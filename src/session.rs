@@ -53,6 +53,24 @@ pub enum SavedSplit {
 pub struct SavedPane {
     pub cwd: String,
     pub title: String,
+    #[serde(default)]
+    pub tmux_session: Option<String>,
+}
+
+/// Unknown foreground state is treated conservatively for close/update policy.
+pub fn foreground_is_busy(shell_pid: Option<u32>, foreground_group: Option<i32>) -> bool {
+    match (shell_pid, foreground_group) {
+        (Some(shell), Some(group)) if group > 0 => shell != group as u32,
+        _ => true,
+    }
+}
+
+pub fn valid_tmux_session(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
 }
 
 fn state_dir() -> Option<PathBuf> {
@@ -113,6 +131,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn close_policy_distinguishes_idle_shells_from_jobs_and_unknown_state() {
+        assert!(!foreground_is_busy(Some(123), Some(123)));
+        assert!(foreground_is_busy(Some(123), Some(456)));
+        assert!(foreground_is_busy(None, Some(123)));
+        assert!(foreground_is_busy(Some(123), None));
+        assert!(valid_tmux_session("term-123_abc"));
+        assert!(!valid_tmux_session("other:session"));
+        let old: SavedPane = serde_json::from_str(r#"{"cwd":"/tmp","title":"shell"}"#).unwrap();
+        assert!(old.tmux_session.is_none());
+    }
+
+    #[test]
     fn round_trips_through_json() {
         let s = SavedSession {
             schema: SCHEMA_VERSION,
@@ -130,10 +160,12 @@ mod tests {
                     SavedPane {
                         cwd: "/Users/alice".to_string(),
                         title: "alice".to_string(),
+                        tmux_session: None,
                     },
                     SavedPane {
                         cwd: "/tmp".to_string(),
                         title: "tmp".to_string(),
+                        tmux_session: Some("term-test".into()),
                     },
                 ],
             }],
