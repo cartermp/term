@@ -169,6 +169,7 @@ pub struct TerminalState {
     saved_attrs: Attrs,
     saved_wrap_next: bool,
     wrap_next: bool,
+    auto_wrap: bool,
     /// Grid coordinates of the most recently printed cell (for combining-char attachment).
     last_placed: (usize, usize),
     /// True immediately after placing a regional-indicator codepoint (U+1F1E6–U+1F1FF),
@@ -222,6 +223,7 @@ impl TerminalState {
             saved_cursor: (0, 0),
             saved_attrs: Attrs::default(),
             saved_wrap_next: false,
+            auto_wrap: true,
             wrap_next: false,
             last_placed: (0, 0),
             last_was_regional_indicator: false,
@@ -505,9 +507,16 @@ impl TerminalState {
                 Self::row_content_len(&row)
             };
             if source_idx == cursor_source_row {
-                let offset = logical.len() + self.cursor_col;
+                // A pending wrap represents an insertion point *after* the
+                // last cell, including a wide glyph ending at the margin.
+                let cursor_offset = if self.wrap_next {
+                    old_cols
+                } else {
+                    self.cursor_col
+                };
+                let offset = logical.len() + cursor_offset;
                 logical_cursor = Some(offset);
-                used = used.max(self.cursor_col);
+                used = used.max(cursor_offset);
             }
             for col in 0..used {
                 logical.push(row.get(col).copied().unwrap_or_default());
@@ -649,6 +658,10 @@ impl TerminalState {
         }
         let width = self.cell_width_for(c);
         if width == 2 && self.cursor_col + 1 >= self.cols {
+            if !self.auto_wrap {
+                return;
+            }
+            self.grid_wrapped[self.cursor_row] = true;
             self.cursor_col = 0;
             self.do_newline();
         }
@@ -674,12 +687,13 @@ impl TerminalState {
             if width == 2 {
                 self.grid[self.cursor_row][self.cursor_col + 1] = Cell::wide_continuation_for(lead);
                 if self.cursor_col + 2 >= self.cols {
-                    self.wrap_next = true;
+                    self.cursor_col = self.cols - 1;
+                    self.wrap_next = self.auto_wrap;
                 } else {
                     self.cursor_col += 2;
                 }
             } else if self.cursor_col + 1 >= self.cols {
-                self.wrap_next = true;
+                self.wrap_next = self.auto_wrap;
             } else {
                 self.cursor_col += 1;
             }
@@ -1083,6 +1097,17 @@ impl Perform for TerminalState {
 
         let inter = intermediates.first().copied().unwrap_or(0);
 
+        // Explicit cursor movement/erasure cancels the deferred right-margin
+        // wrap. SGR, mode queries and save/restore must preserve it.
+        if inter == 0
+            && matches!(
+                action,
+                'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'G' | 'H' | 'f' | 'd' | 'J' | 'K' | 'X'
+            )
+        {
+            self.wrap_next = false;
+        }
+
         match (inter, action) {
             (0, 'A') => {
                 let n = p0.max(1) as usize;
@@ -1262,6 +1287,7 @@ impl Perform for TerminalState {
                     }
                     match param {
                         1 => self.cursor_keys_app_mode = true,
+                        7 => self.auto_wrap = true,
                         1000 | 1002 | 1003 => self.mouse_tracking = true,
                         1004 => self.focus_tracking = true,
                         1006 => self.mouse_sgr = true,
@@ -1277,6 +1303,10 @@ impl Perform for TerminalState {
                 for &param in &p {
                     match param {
                         1 => self.cursor_keys_app_mode = false,
+                        7 => {
+                            self.auto_wrap = false;
+                            self.wrap_next = false;
+                        }
                         1000 | 1002 | 1003 => self.mouse_tracking = false,
                         1004 => self.focus_tracking = false,
                         1006 => self.mouse_sgr = false,
@@ -1293,6 +1323,9 @@ impl Perform for TerminalState {
     }
 
     fn esc_dispatch(&mut self, _intermediates: &[u8], _ignore: bool, byte: u8) {
+        if matches!(byte, b'D' | b'E' | b'M') {
+            self.wrap_next = false;
+        }
         match byte {
             b'7' => {
                 self.saved_cursor = (self.cursor_row, self.cursor_col);
@@ -1465,6 +1498,7 @@ impl TerminalState {
         self.mouse_tracking = false;
         self.mouse_sgr = false;
         self.insert_mode = false;
+        self.auto_wrap = true;
         self.wrap_next = false;
     }
 }
@@ -3634,9 +3668,8 @@ mod tests {
     // ── Wrap-pending state ────────────────────────────────────────────────────
 
     #[test]
-    fn wrap_next_not_cleared_by_cursor_movement_sequences() {
-        // CUP (H) explicitly clears wrap_next. Cursor movement sequences
-        // A/B/C/D do not — consistent with xterm behaviour.
+    fn cursor_movement_cancels_pending_wrap() {
+        // Explicit movement cancels pending wrap, matching xterm.
         let mut t = t(5, 5);
         t.process(b"\x1b[2;1H"); // cursor to row 1, col 0
         t.process(b"ABCDE"); // fill 5-col row → wrap_next = true
@@ -3650,9 +3683,47 @@ mod tests {
         t.process(b"ABCDE");
         assert!(t.state.wrap_next);
 
-        // CUU does NOT clear it
+        // CUU must also cancel it.
         t.process(b"\x1b[1A");
-        assert!(t.state.wrap_next, "CUU must not affect pending wrap");
+        assert!(!t.state.wrap_next, "CUU must cancel pending wrap");
+    }
+
+    #[test]
+    fn resize_at_right_margin_keeps_next_write_after_last_character() {
+        let mut t = t(5, 3);
+        t.process(b"ABCDE");
+        t.resize(10, 3);
+        t.process(b"F");
+        assert_eq!(row_text(&t.state.grid[0]), "ABCDEF");
+    }
+
+    #[test]
+    fn resize_at_wide_margin_preserves_insertion_point() {
+        let mut t = t(5, 3);
+        t.process("abc中".as_bytes());
+        assert_eq!(t.state.cursor_col, 4);
+        t.resize(10, 3);
+        t.process(b"F");
+        assert_eq!(row_text(&t.state.grid[0]), "abc中F");
+    }
+
+    #[test]
+    fn left_from_right_margin_overwrites_without_wrapping() {
+        let mut t = t(5, 3);
+        t.process(b"ABCDE\x1b[1DX");
+        assert_eq!(row_text(&t.state.grid[0]), "ABCXE");
+        assert_eq!(row_text(&t.state.grid[1]), "");
+    }
+
+    #[test]
+    fn disabled_autowrap_overwrites_margin_and_reset_restores_wrapping() {
+        let mut t = t(5, 3);
+        t.process(b"\x1b[?7lABCDEF");
+        assert_eq!(row_text(&t.state.grid[0]), "ABCDF");
+        assert_eq!(row_text(&t.state.grid[1]), "");
+        t.process(b"\x1b[?7hGH");
+        assert_eq!(row_text(&t.state.grid[0]), "ABCDG");
+        assert_eq!(row_text(&t.state.grid[1]), "H");
     }
 
     #[test]
