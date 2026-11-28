@@ -9,6 +9,7 @@ pub struct Preferences {
     pub background_rgb: [u8; 3],
     pub background_alpha: u8,
     pub use_tmux: bool,
+    pub clipboard_read_policy: crate::clipboard::ReadPolicy,
 }
 
 impl Default for Preferences {
@@ -19,6 +20,7 @@ impl Default for Preferences {
             background_rgb: [bg.color.r, bg.color.g, bg.color.b],
             background_alpha: bg.alpha,
             use_tmux: false,
+            clipboard_read_policy: crate::clipboard::ReadPolicy::default(),
         }
     }
 }

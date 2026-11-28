@@ -1,7 +1,8 @@
 #[cfg(target_os = "macos")]
 mod platform;
 use term::{
-    command_suggest, completion, config, input, preferences, renderer, session, terminal, updater,
+    clipboard, command_suggest, completion, config, input, preferences, renderer, session,
+    terminal, updater,
 };
 
 use std::collections::HashMap;
@@ -167,6 +168,7 @@ struct Pane {
     child_killer: Box<dyn ChildKiller + Send + Sync>,
     shell_pid: Option<u32>,
     tmux_session: Option<String>,
+    clipboard_access: clipboard::Access,
     pty_output: Arc<PtyOutput>,
     pty_scratch: Vec<u8>,
     ghost_text: Option<String>,
@@ -245,6 +247,13 @@ impl Drop for Pane {
 
 /// Map a physical key code to its base ASCII byte (unshifted, no modifiers).
 /// Used to recover the intended letter when Alt/Option produces a Unicode character (macOS).
+fn is_paste_modifier(key: &Key) -> bool {
+    matches!(
+        key,
+        Key::Named(NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::Super)
+    )
+}
+
 fn physical_key_to_ascii(kc: KeyCode) -> Option<u8> {
     match kc {
         KeyCode::KeyA => Some(b'a'),
@@ -765,6 +774,7 @@ impl TerminalWindow {
         if index == self.active_pane {
             return;
         }
+        self.active_mut().clipboard_access.revoke();
         self.active_pane = index;
         self.update_ghost();
         self.sync_title();
@@ -1098,6 +1108,14 @@ impl TerminalWindow {
         let alt = self.modifiers.alt_key();
         let sup = self.modifiers.super_key();
         let shift = self.modifiers.shift_key();
+        if ctrl
+            && !sup
+            && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("v"))
+        {
+            self.active_mut().clipboard_access.arm_paste(Instant::now());
+        } else if !is_paste_modifier(&event.logical_key) {
+            self.active_mut().clipboard_access.revoke();
+        }
 
         // Clear selection on any keypress (except Cmd+C and bare modifiers)
         let is_cmd_c = sup && matches!(&event.logical_key, Key::Character(c) if c.as_str() == "c");
@@ -1735,6 +1753,7 @@ impl App {
             child_killer,
             shell_pid,
             tmux_session,
+            clipboard_access: clipboard::Access::default(),
             pty_output,
             pty_scratch: Vec::new(),
             ghost_text: None,
@@ -2371,6 +2390,11 @@ impl ApplicationHandler<AppEvent> for App {
                 }
                 // Send focus-in / focus-out to the active pane if ?1004h is on.
                 if let Some(tw) = self.windows.get_mut(&window_id) {
+                    if !focused {
+                        for pane in &mut tw.panes {
+                            pane.clipboard_access.revoke();
+                        }
+                    }
                     let seq: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
                     if tw.active().terminal.state.focus_tracking {
                         tw.active_mut().write(seq);
@@ -2869,6 +2893,7 @@ impl ApplicationHandler<AppEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::PtyReady { pane_id } => {
+                let clipboard_policy = self.preferences.clipboard_read_policy;
                 let window_id = match self.pane_to_window.get(&pane_id).copied() {
                     Some(w) => w,
                     None => return,
@@ -2894,11 +2919,11 @@ impl ApplicationHandler<AppEvent> for App {
                     if sync_before && !sync_after {
                         tw.window.request_redraw();
                     }
-                    let clipboard_payload = pane
-                        .terminal
-                        .state
-                        .osc_52_query
-                        .then(osc52_clipboard_payload);
+                    let clipboard_payload = (pane.terminal.state.osc_52_query
+                        && pane
+                            .clipboard_access
+                            .consume_read(clipboard_policy, Instant::now()))
+                    .then(osc52_clipboard_payload);
                     let responses = drain_terminal_host_responses(
                         &mut pane.terminal.state,
                         clipboard_payload.as_deref().unwrap_or(""),
@@ -3008,12 +3033,20 @@ fn osc52_clipboard_payload() -> String {
     #[cfg(target_os = "macos")]
     {
         if let Some(png) = platform::clipboard_png() {
-            return base64_encode(&png);
+            return if png.len() <= clipboard::MAX_CLIPBOARD_BYTES {
+                base64_encode(&png)
+            } else {
+                String::new()
+            };
         }
         if let Some(text) = platform::clipboard_text()
             && !text.is_empty()
         {
-            return base64_encode(text.as_bytes());
+            return if text.len() <= clipboard::MAX_CLIPBOARD_BYTES {
+                base64_encode(text.as_bytes())
+            } else {
+                String::new()
+            };
         }
         String::new()
     }
@@ -3023,7 +3056,11 @@ fn osc52_clipboard_payload() -> String {
         if text.is_empty() {
             return String::new();
         }
-        base64_encode(text.as_bytes())
+        if text.len() <= clipboard::MAX_CLIPBOARD_BYTES {
+            base64_encode(text.as_bytes())
+        } else {
+            String::new()
+        }
     }
 }
 

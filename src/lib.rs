@@ -1,5 +1,6 @@
 //! Portable terminal state, rendering preparation, and supporting services.
 //! The native window and macOS integration live in the `term` binary.
+pub mod clipboard;
 pub mod command_suggest;
 pub mod completion;
 pub mod config;
