@@ -3,7 +3,9 @@
 pub mod command_suggest;
 pub mod completion;
 pub mod config;
+pub mod fonts;
 pub mod input;
+pub mod preferences;
 pub mod renderer;
 pub mod session;
 pub mod terminal;

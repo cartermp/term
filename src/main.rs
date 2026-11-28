@@ -1,6 +1,8 @@
 #[cfg(target_os = "macos")]
 mod platform;
-use term::{command_suggest, completion, config, input, renderer, session, terminal, updater};
+use term::{
+    command_suggest, completion, config, input, preferences, renderer, session, terminal, updater,
+};
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -16,7 +18,7 @@ use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
 use completion::Engine;
-use config::{BackgroundAppearance, DEFAULT_BACKGROUND_APPEARANCE, WINDOW_HEIGHT, WINDOW_WIDTH};
+use config::{BackgroundAppearance, FONT_SIZE_PT, WINDOW_HEIGHT, WINDOW_WIDTH};
 use renderer::{PaneView, Renderer, RendererShared};
 use terminal::Terminal;
 use updater::UpdateCheck;
@@ -1157,6 +1159,9 @@ impl TerminalWindow {
                     return KeyAction::None;
                 }
                 Key::Character(c) => match c.as_str() {
+                    "+" | "=" => return KeyAction::Zoom(1),
+                    "-" => return KeyAction::Zoom(-1),
+                    "0" => return KeyAction::ResetZoom,
                     "c" => {
                         if self.panes[self.active_pane].selection.is_some() {
                             let raw = self.selection_text();
@@ -1339,6 +1344,8 @@ enum KeyAction {
     SelectTab(usize),
     SplitVertical,
     SplitHorizontal,
+    Zoom(i8),
+    ResetZoom,
 }
 
 // ── App ───────────────────────────────────────────────────────────────────────
@@ -1351,6 +1358,7 @@ struct App {
     proxy: EventLoopProxy<AppEvent>,
     tabbing_id: String,
     background: BackgroundAppearance,
+    preferences: preferences::Preferences,
     checking_for_updates: bool,
     /// Ghost-text completion engine, shared across every pane. Loaded once at
     /// startup — new commands in the current session won't be reflected until
@@ -1376,6 +1384,7 @@ impl App {
         proxy: EventLoopProxy<AppEvent>,
         pending_restore: Option<session::SavedSession>,
     ) -> Self {
+        let preferences = preferences::Preferences::load();
         Self {
             wgpu: None,
             windows: HashMap::new(),
@@ -1383,7 +1392,8 @@ impl App {
             next_pane_id: 0,
             proxy,
             tabbing_id: format!("term-{}", std::process::id()),
-            background: DEFAULT_BACKGROUND_APPEARANCE,
+            background: preferences.background(),
+            preferences,
             checking_for_updates: false,
             engine: Arc::new(Engine::new()),
             renderer_shareds: HashMap::new(),
@@ -1477,6 +1487,7 @@ impl App {
             wgpu.queue.clone(),
             wgpu.surface_format,
             scale_factor,
+            self.preferences.font_size,
         ));
         self.renderer_shareds.insert(key, Arc::clone(&shared));
         shared
@@ -1484,9 +1495,35 @@ impl App {
 
     fn apply_background_appearance(&mut self, background: BackgroundAppearance) {
         self.background = background;
+        self.preferences.set_background(background);
+        if let Err(e) = self.preferences.save() {
+            eprintln!("term: cannot save appearance: {e}");
+        }
         for tw in self.windows.values_mut() {
             tw.renderer.set_background(background);
             tw.window.request_redraw();
+        }
+    }
+
+    fn set_font_size(&mut self, size: f32) {
+        self.preferences.font_size = size.clamp(8., 48.);
+        if let Err(e) = self.preferences.save() {
+            eprintln!("term: cannot save font size: {e}");
+        }
+        self.renderer_shareds.clear();
+        let windows: Vec<_> = self
+            .windows
+            .iter()
+            .map(|(id, tw)| (*id, tw.window.scale_factor()))
+            .collect();
+        for (id, scale) in windows {
+            let shared = self.shared_renderer_for(scale);
+            if let Some(tw) = self.windows.get_mut(&id) {
+                tw.renderer = Renderer::new(shared, self.background);
+                let size = tw.window.inner_size();
+                tw.on_resize(size.width, size.height);
+                tw.window.request_redraw();
+            }
         }
     }
 
@@ -2241,6 +2278,9 @@ impl ApplicationHandler<AppEvent> for App {
                     let shared = self.shared_renderer_for(scale_factor);
                     if let Some(tw) = self.windows.get_mut(&window_id) {
                         tw.renderer = Renderer::new(shared, self.background);
+                        let size = tw.window.inner_size();
+                        tw.on_resize(size.width, size.height);
+                        tw.window.request_redraw();
                     }
                 }
             }
@@ -2279,6 +2319,10 @@ impl ApplicationHandler<AppEvent> for App {
 
                 match action {
                     KeyAction::None => {}
+                    KeyAction::Zoom(delta) => {
+                        self.set_font_size(self.preferences.font_size + delta as f32)
+                    }
+                    KeyAction::ResetZoom => self.set_font_size(FONT_SIZE_PT),
                     KeyAction::OpenTab => {
                         self.open_tab(event_loop);
                     }

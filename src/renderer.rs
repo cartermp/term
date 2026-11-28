@@ -1,4 +1,5 @@
 use crate::config::*;
+use crate::fonts::{FontBook, Glyph, Style};
 use crate::terminal::TerminalState;
 use bytemuck::{Pod, Zeroable};
 use std::collections::HashMap;
@@ -222,6 +223,7 @@ enum GlyphOp {
     Block,
     /// Draw glyph `id` from the atlas at this cell's pixel origin.
     Glyph(u16),
+    Fallback(char),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -445,7 +447,7 @@ fn compute_row_glyph_ops_impl(
             let abs_col = run_start + sg.char_idx;
             if abs_col < vis_cols {
                 ops[abs_col] = if sg.glyph_id == 0 {
-                    GlyphOp::Skip
+                    GlyphOp::Fallback(run_chars[sg.char_idx])
                 } else {
                     GlyphOp::Glyph(sg.glyph_id)
                 };
@@ -643,7 +645,7 @@ impl StaticFrameKey {
 /// every window at the same DPI scale shares the same GPU atlas texture
 /// instead of paying for a separate four-page atlas per window.
 struct AtlasPack {
-    cache: HashMap<u16, Option<AtlasEntry>>,
+    cache: HashMap<Glyph, Option<AtlasEntry>>,
     x: u32,
     y: u32,
     row_h: u32,
@@ -673,13 +675,12 @@ pub struct RendererShared {
     pub atlas_bg: wgpu::BindGroup,
     atlas_pack: Mutex<AtlasPack>,
 
-    font: fontdue::Font,
+    fonts: Mutex<FontBook>,
     /// HarfBuzz-compatible shaper for OpenType ligature / calt substitution.
     rb_face: rustybuzz::Face<'static>,
     pub cell_width: usize,
     pub cell_height: usize,
     pub baseline: i32,
-    font_size: f32,
     /// Kept so the shared can be looked up by scale at GC time, even though
     /// internal methods don't reference it directly.
     #[allow(dead_code)]
@@ -692,22 +693,16 @@ impl RendererShared {
         queue: Arc<wgpu::Queue>,
         surface_format: wgpu::TextureFormat,
         scale_factor: f64,
+        font_size_pt: f32,
     ) -> Self {
         // ── Font ──────────────────────────────────────────────────────────────
-        let font_size = (FONT_SIZE_PT * scale_factor as f32).round();
+        let font_size = (font_size_pt.clamp(8., 48.) * scale_factor as f32).round();
         // Shaping (incl. ligatures) is handled by rustybuzz below; fontdue
         // only needs to rasterise by glyph id, so we skip the OpenType
         // substitution tables — saves a couple of MB of heap for a font as
         // ligature-heavy as JetBrains Mono.
-        let font = fontdue::Font::from_bytes(
-            FONT_BYTES,
-            fontdue::FontSettings {
-                scale: font_size,
-                collection_index: 0,
-                load_substitutions: false,
-            },
-        )
-        .expect("font load");
+        let fonts = FontBook::new(font_size);
+        let font = fonts.primary();
         let rb_face = rustybuzz::Face::from_slice(FONT_BYTES, 0).expect("rustybuzz face load");
 
         let (m, _) = font.rasterize('M', font_size);
@@ -800,7 +795,7 @@ impl RendererShared {
             ],
         });
 
-        Self {
+        let shared = Self {
             device,
             queue,
             surface_format,
@@ -817,33 +812,35 @@ impl RendererShared {
                 layer: 0,
                 full: false,
             }),
-            font,
+            fonts: Mutex::new(fonts),
             rb_face,
             cell_width,
             cell_height,
             baseline: ascent,
-            font_size,
             scale_factor,
-        }
+        };
+        let replacement = shared.fonts.lock().unwrap().replacement();
+        shared.ensure_glyph(replacement);
+        shared
     }
 
     /// Ensure OpenType glyph `id` is in the shared atlas. Returns the entry,
     /// or `None` if the glyph is missing or invisible (id 0, zero-size bitmap).
-    fn ensure_glyph_id(&self, id: u16) -> Option<AtlasEntry> {
-        if id == 0 {
+    fn ensure_glyph(&self, glyph: Glyph) -> Option<AtlasEntry> {
+        if glyph.id == 0 {
             return None;
         }
         let mut pack = self.atlas_pack.lock().unwrap();
-        if let Some(entry) = pack.cache.get(&id) {
+        if let Some(entry) = pack.cache.get(&glyph) {
             return entry.clone();
         }
         if pack.full {
-            pack.cache.insert(id, None);
+            pack.cache.insert(glyph, None);
             return None;
         }
-        let (m, bitmap) = self.font.rasterize_indexed(id, self.font_size);
+        let (m, bitmap) = self.fonts.lock().unwrap().rasterize(glyph);
         if m.width == 0 || m.height == 0 {
-            pack.cache.insert(id, None);
+            pack.cache.insert(glyph, None);
             return None;
         }
         let gw = m.width as u32;
@@ -865,7 +862,7 @@ impl RendererShared {
                 // cached frame. The atlas is deliberately sized so reaching
                 // this path requires an unusually diverse visible glyph set.
                 pack.full = true;
-                pack.cache.insert(id, None);
+                pack.cache.insert(glyph, None);
                 return None;
             }
         }
@@ -918,7 +915,7 @@ impl RendererShared {
             w: gw,
             h: gh,
         };
-        pack.cache.insert(id, Some(entry.clone()));
+        pack.cache.insert(glyph, Some(entry.clone()));
         Some(entry)
     }
 }
@@ -1135,8 +1132,12 @@ impl Renderer {
 
     // ── Glyph emit helpers ────────────────────────────────────────────────────
 
-    fn glyph_instance(&self, id: u16, px: f32, py: f32, fg: [f32; 4]) -> Option<GlyphInst> {
-        self.shared.ensure_glyph_id(id).map(|e| GlyphInst {
+    fn glyph_instance(&self, glyph: Glyph, px: f32, py: f32, fg: [f32; 4]) -> Option<GlyphInst> {
+        let entry = self.shared.ensure_glyph(glyph).or_else(|| {
+            let replacement = self.shared.fonts.lock().unwrap().replacement();
+            self.shared.ensure_glyph(replacement)
+        });
+        entry.map(|e| GlyphInst {
             pos: [px + e.glyph_x as f32, py + e.glyph_y as f32],
             sz: [e.w as f32, e.h as f32],
             uv_pos: [e.uv_x, e.uv_y],
@@ -1146,15 +1147,43 @@ impl Renderer {
         })
     }
 
-    fn emit_glyph_id(&mut self, id: u16, px: f32, py: f32, fg: [f32; 4]) {
-        if let Some(instance) = self.glyph_instance(id, px, py, fg) {
+    fn emit_cell_char(
+        &mut self,
+        c: char,
+        shaped: Option<u16>,
+        style: Style,
+        px: f32,
+        py: f32,
+        fg: [f32; 4],
+    ) {
+        let glyph = if let Some(id) = shaped.filter(|_| style == Style::default()) {
+            Glyph { font: 0, id }
+        } else {
+            self.shared.fonts.lock().unwrap().resolve(c, style)
+        };
+        if let Some(mut instance) = self.glyph_instance(glyph, px, py, fg) {
+            if glyph.font >= 4 {
+                let columns = unicode_width::UnicodeWidthChar::width(c)
+                    .unwrap_or(1)
+                    .max(1);
+                instance.sz[0] = instance.sz[0].min(self.cell_width as f32 * columns as f32);
+                instance.sz[1] = instance.sz[1].min(self.cell_height as f32);
+                instance.pos[0] = instance.pos[0].max(px);
+                instance.pos[1] =
+                    instance.pos[1].clamp(py, py + self.cell_height as f32 - instance.sz[1]);
+            }
             self.glyphs.push(instance);
         }
     }
 
     fn emit_dynamic_char(&mut self, c: char, px: f32, py: f32, fg: [f32; 4]) {
-        let id = self.shared.font.lookup_glyph_index(c);
-        if let Some(instance) = self.glyph_instance(id, px, py, fg) {
+        let glyph = self
+            .shared
+            .fonts
+            .lock()
+            .unwrap()
+            .resolve(c, Style::default());
+        if let Some(instance) = self.glyph_instance(glyph, px, py, fg) {
             self.dynamic_glyphs.push(instance);
         }
     }
@@ -1431,12 +1460,20 @@ impl Renderer {
                                     self.push_block_char(px, py, cw, ch, c, fg);
                                 }
                             }
-                            GlyphOp::Glyph(glyph_id) => {
-                                self.emit_glyph_id(glyph_id, px, py, fg);
+                            GlyphOp::Glyph(_) | GlyphOp::Fallback(_) => {
+                                let style = Style {
+                                    bold: cell.attrs.bold,
+                                    italic: cell.attrs.italic,
+                                };
+                                let shaped = if let GlyphOp::Glyph(id) = glyph_op {
+                                    Some(id)
+                                } else {
+                                    None
+                                };
+                                self.emit_cell_char(c, shaped, style, px, py, fg);
                                 // Combining chars overlay at the same cell origin.
                                 for &combining in cell.combining_chars() {
-                                    let comb_id = self.shared.font.lookup_glyph_index(combining);
-                                    self.emit_glyph_id(comb_id, px, py, fg);
+                                    self.emit_cell_char(combining, None, style, px, py, fg);
                                 }
                             }
                         }
@@ -1519,12 +1556,13 @@ impl Renderer {
                 && let Some(g) = pane.ghost
             {
                 let py = oy + pane.state.cursor_row as f32 * ch;
-                for (i, c) in g.chars().enumerate() {
-                    let col = pane.state.cursor_col + i;
+                let mut col = pane.state.cursor_col;
+                for c in g.chars() {
                     if col >= vis_cols {
                         break;
                     }
                     self.emit_dynamic_char(c, ox + col as f32 * cw, py, c2f(GHOST_COLOR));
+                    col += unicode_width::UnicodeWidthChar::width(c).unwrap_or(1);
                 }
             }
 
@@ -2213,7 +2251,7 @@ mod tests {
         let mut term = make_term(6, 2);
         term.process("界".as_bytes());
         let ops = compute_row_glyph_ops_impl(&face, &term.state, 0, 6);
-        assert!(matches!(ops[0], GlyphOp::Glyph(_) | GlyphOp::Skip));
+        assert_eq!(ops[0], GlyphOp::Fallback('界'));
         assert!(matches!(ops[1], GlyphOp::Skip));
     }
 
