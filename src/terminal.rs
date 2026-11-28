@@ -153,6 +153,10 @@ pub struct TerminalState {
     /// When true, scroll wheel events are sent as mouse escape sequences instead
     /// of being handled locally by the terminal.
     pub mouse_tracking: bool,
+    pub mouse_mode: crate::input::MouseMode,
+    /// Supported Kitty progressive enhancement: disambiguate escape codes.
+    pub keyboard_flags: u8,
+    keyboard_stack: Vec<u8>,
     /// Whether SGR mouse encoding is active (?1006h).
     /// SGR format: `\x1b[<btn;col;rowM/m`  — supports >223 cols/rows.
     /// When false, the legacy X10 format is used instead.
@@ -242,6 +246,9 @@ impl TerminalState {
             cursor_visible: true,
             focus_tracking: false,
             mouse_tracking: false,
+            mouse_mode: crate::input::MouseMode::Off,
+            keyboard_flags: 0,
+            keyboard_stack: Vec::new(),
             mouse_sgr: false,
             sync_output: false,
             insert_mode: false,
@@ -1145,6 +1152,29 @@ impl Perform for TerminalState {
         }
 
         match (inter, action) {
+            (b'?', 'u') => {
+                self.pending_responses
+                    .push(format!("\x1b[?{}u", self.keyboard_flags).into_bytes());
+            }
+            (b'>', 'u') => {
+                if self.keyboard_stack.len() < 16 {
+                    self.keyboard_stack.push(self.keyboard_flags);
+                    self.keyboard_flags = p0 as u8 & 1;
+                }
+            }
+            (b'<', 'u') => {
+                for _ in 0..(p0.max(1) as usize).min(16) {
+                    self.keyboard_flags = self.keyboard_stack.pop().unwrap_or(0);
+                }
+            }
+            (b'=', 'u') => {
+                let flags = p0 as u8 & 1;
+                self.keyboard_flags = match p1 {
+                    2 => self.keyboard_flags | flags,
+                    3 => self.keyboard_flags & !flags,
+                    _ => flags,
+                };
+            }
             (0, 'A') => {
                 let n = p0.max(1) as usize;
                 self.cursor_row = self.cursor_row.saturating_sub(n);
@@ -1338,7 +1368,14 @@ impl Perform for TerminalState {
                         1 => self.cursor_keys_app_mode = true,
                         7 => self.auto_wrap = true,
                         25 => self.cursor_visible = true,
-                        1000 | 1002 | 1003 => self.mouse_tracking = true,
+                        1000 | 1002 | 1003 => {
+                            self.mouse_tracking = true;
+                            self.mouse_mode = match param {
+                                1002 => crate::input::MouseMode::Drag,
+                                1003 => crate::input::MouseMode::Any,
+                                _ => crate::input::MouseMode::Press,
+                            };
+                        }
                         1004 => self.focus_tracking = true,
                         1006 => self.mouse_sgr = true,
                         47 | 1047 => self.enter_alt_screen(false),
@@ -1358,7 +1395,10 @@ impl Perform for TerminalState {
                             self.wrap_next = false;
                         }
                         25 => self.cursor_visible = false,
-                        1000 | 1002 | 1003 => self.mouse_tracking = false,
+                        1000 | 1002 | 1003 => {
+                            self.mouse_tracking = false;
+                            self.mouse_mode = crate::input::MouseMode::Off;
+                        }
                         1004 => self.focus_tracking = false,
                         1006 => self.mouse_sgr = false,
                         47 | 1047 => self.leave_alt_screen(false),
@@ -1550,6 +1590,9 @@ impl TerminalState {
         self.focus_tracking = false;
         self.sync_output = false;
         self.mouse_tracking = false;
+        self.mouse_mode = crate::input::MouseMode::Off;
+        self.keyboard_flags = 0;
+        self.keyboard_stack.clear();
         self.mouse_sgr = false;
         self.insert_mode = false;
         self.auto_wrap = true;
@@ -1627,6 +1670,25 @@ impl Terminal {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn keyboard_negotiation_push_pop_query_and_reset() {
+        let mut term = Terminal::new(20, 3);
+        term.process(b"\x1b[?u\x1b[>31u\x1b[?u\x1b[>0u\x1b[<u");
+        assert_eq!(
+            term.state.keyboard_flags, 1,
+            "only implemented flags may be advertised"
+        );
+        assert_eq!(
+            term.state.pending_responses,
+            vec![b"\x1b[?0u".to_vec(), b"\x1b[?1u".to_vec()]
+        );
+        term.process(b"\x1b[<u");
+        assert_eq!(term.state.keyboard_flags, 0);
+        term.process(b"\x1b[>1u\x1b[!p");
+        assert_eq!(term.state.keyboard_flags, 0);
+        assert!(term.state.keyboard_stack.is_empty());
+    }
 
     #[test]
     fn synchronized_output_exposes_only_committed_frames_and_recovers() {

@@ -1,5 +1,6 @@
+#[cfg(target_os = "macos")]
 mod platform;
-use term::{command_suggest, completion, config, renderer, session, terminal, updater};
+use term::{command_suggest, completion, config, input, renderer, session, terminal, updater};
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -490,28 +491,42 @@ enum MouseWheelAction {
     PtyWrites(Vec<Vec<u8>>),
 }
 
+#[cfg(test)]
 fn mouse_button_report(
     state: &terminal::TerminalState,
     button: u32,
     pressed: bool,
     cell: Option<(usize, usize)>,
 ) -> Option<Vec<u8>> {
+    mouse_button_report_mods(state, button, pressed, cell, input::Modifiers::default())
+}
+
+fn mouse_button_report_mods(
+    state: &terminal::TerminalState,
+    button: u32,
+    pressed: bool,
+    cell: Option<(usize, usize)>,
+    mods: input::Modifiers,
+) -> Option<Vec<u8>> {
     if !state.mouse_tracking {
         return None;
     }
-
     let (row, col) = cell?;
-    let col1 = col + 1;
-    let row1 = row + 1;
-    if state.mouse_sgr {
-        let suffix = if pressed { 'M' } else { 'm' };
-        Some(format!("\x1b[<{button};{col1};{row1}{suffix}").into_bytes())
-    } else {
-        let legacy_button = if pressed { button } else { 3 };
-        let cb = (32 + legacy_button).min(255) as u8;
-        let cx = (32 + col1).min(255) as u8;
-        let cy = (32 + row1).min(255) as u8;
-        Some(vec![0x1b, b'[', b'M', cb, cx, cy])
+    Some(input::mouse_report(
+        state.mouse_sgr,
+        button,
+        pressed,
+        row,
+        col,
+        mods,
+    ))
+}
+
+fn mouse_modifiers(mods: ModifiersState) -> input::Modifiers {
+    input::Modifiers {
+        shift: mods.shift_key(),
+        alt: mods.alt_key(),
+        ctrl: mods.control_key(),
     }
 }
 
@@ -669,6 +684,8 @@ struct TerminalWindow {
 
     modifiers: ModifiersState,
     cursor_pos: (f64, f64),
+    pressed_mouse: Option<u32>,
+    ime_preedit: String,
 
     // Selection drag state (mirrors old App fields, now per-window)
     sel_anchor: Option<(i64, usize)>,
@@ -990,11 +1007,25 @@ impl TerminalWindow {
                 state,
                 show_cursor: (i == self.active_pane)
                     && (self.cursor_visible || !state.cursor_blinks()),
-                ghost: pane.ghost_text.as_deref(),
+                ghost: if i == self.active_pane && !self.ime_preedit.is_empty() {
+                    Some(self.ime_preedit.as_str())
+                } else {
+                    pane.ghost_text.as_deref()
+                },
                 selection: sel,
                 url_underlines: &url_ulines[i],
             });
         }
+
+        let active = self.active();
+        let (ox, oy, _, _) = rects[self.active_pane];
+        self.window.set_ime_cursor_area(
+            winit::dpi::PhysicalPosition::new(
+                ox as f64 + active.terminal.state.cursor_col as f64 * cw as f64,
+                oy as f64 + active.terminal.state.cursor_row as f64 * ch as f64,
+            ),
+            winit::dpi::PhysicalSize::new(cw as u32, ch as u32),
+        );
 
         let output = match self.surface.get_current_texture() {
             Ok(o) => o,
@@ -1185,119 +1216,82 @@ impl TerminalWindow {
             }
         }
 
-        // ── Alt+named keys ────────────────────────────────────────────────────
-        if alt {
-            match &event.logical_key {
-                Key::Named(NamedKey::ArrowLeft) => {
-                    self.pty_write(b"\x1bb");
-                    return KeyAction::None;
-                }
-                Key::Named(NamedKey::ArrowRight) => {
-                    self.pty_write(b"\x1bf");
-                    return KeyAction::None;
-                }
-                Key::Named(NamedKey::Backspace) => {
-                    self.pty_write(b"\x1b\x7f");
-                    return KeyAction::None;
-                }
-                Key::Named(NamedKey::Delete) => {
-                    self.pty_write(b"\x1bd");
-                    return KeyAction::None;
-                }
-                _ => {}
-            }
-        }
-
-        // Shift+Enter → kitty Shift+Enter
-        if shift && !ctrl && !alt && matches!(&event.logical_key, Key::Named(NamedKey::Enter)) {
-            self.active_mut().ghost_text = None;
-            self.pty_write(b"\x1b[13;2u");
-            return KeyAction::None;
-        }
-        // Shift+Tab → reverse tab
-        if shift && !ctrl && !alt && matches!(&event.logical_key, Key::Named(NamedKey::Tab)) {
-            self.pty_write(b"\x1b[Z");
-            return KeyAction::None;
-        }
-
-        // ── Printable text ────────────────────────────────────────────────────
-        if !ctrl
-            && !alt
-            && let Some(text) = &event.text
-        {
-            self.active_mut().ghost_text = None;
-            let bytes = text.as_str().as_bytes().to_vec();
-            self.active_mut().write(&bytes);
-            return KeyAction::None;
-        }
-
-        match &event.logical_key {
-            Key::Named(NamedKey::Enter) => {
-                self.active_mut().ghost_text = None;
-                self.pty_write(b"\r");
-            }
-            Key::Named(NamedKey::Backspace) => {
-                self.active_mut().ghost_text = None;
-                self.pty_write(b"\x7f");
-            }
-            Key::Named(NamedKey::Tab) => {
-                self.active_mut().ghost_text = None;
-                self.pty_write(b"\t");
-            }
-            Key::Named(NamedKey::Escape) => {
-                self.active_mut().ghost_text = None;
-                self.pty_write(b"\x1b");
-            }
-            Key::Named(NamedKey::ArrowRight) => {
-                if self.active().ghost_text.is_some() {
-                    self.accept_ghost();
-                } else {
-                    let app = self.active().terminal.state.cursor_keys_app_mode;
-                    self.pty_write(if app { b"\x1bOC" } else { b"\x1b[C" });
-                }
-            }
-            Key::Named(NamedKey::ArrowUp) => {
-                self.active_mut().ghost_text = None;
-                let app = self.active().terminal.state.cursor_keys_app_mode;
-                self.pty_write(if app { b"\x1bOA" } else { b"\x1b[A" });
-            }
-            Key::Named(NamedKey::ArrowDown) => {
-                self.active_mut().ghost_text = None;
-                let app = self.active().terminal.state.cursor_keys_app_mode;
-                self.pty_write(if app { b"\x1bOB" } else { b"\x1b[B" });
-            }
-            Key::Named(NamedKey::ArrowLeft) => {
-                self.active_mut().ghost_text = None;
-                let app = self.active().terminal.state.cursor_keys_app_mode;
-                self.pty_write(if app { b"\x1bOD" } else { b"\x1b[D" });
-            }
-            Key::Named(NamedKey::Home) => self.pty_write(b"\x1b[H"),
-            Key::Named(NamedKey::End) => self.pty_write(b"\x1b[F"),
-            Key::Named(NamedKey::PageUp) => self.pty_write(b"\x1b[5~"),
-            Key::Named(NamedKey::PageDown) => self.pty_write(b"\x1b[6~"),
-            Key::Named(NamedKey::Delete) => self.pty_write(b"\x1b[3~"),
-            Key::Character(c) if ctrl => {
-                if let Some(ch) = c.chars().next() {
-                    let byte = match ch {
-                        '_' => 0x1f_u8,
-                        ch => (ch.to_ascii_lowercase() as u8)
-                            .wrapping_sub(b'a')
-                            .wrapping_add(1),
-                    };
-                    if byte > 0 && byte < 32 {
-                        self.active_mut().ghost_text = None;
-                        self.pty_write(&[byte]);
-                    }
-                }
-            }
-            Key::Character(_) if alt => {
-                if let PhysicalKey::Code(kc) = event.physical_key
+        let terminal_key = match &event.logical_key {
+            Key::Named(key) => match key {
+                NamedKey::Enter => Some(input::Key::Enter),
+                NamedKey::Tab => Some(input::Key::Tab),
+                NamedKey::Backspace => Some(input::Key::Backspace),
+                NamedKey::Escape => Some(input::Key::Escape),
+                NamedKey::ArrowUp => Some(input::Key::Up),
+                NamedKey::ArrowDown => Some(input::Key::Down),
+                NamedKey::ArrowLeft => Some(input::Key::Left),
+                NamedKey::ArrowRight => Some(input::Key::Right),
+                NamedKey::Home => Some(input::Key::Home),
+                NamedKey::End => Some(input::Key::End),
+                NamedKey::PageUp => Some(input::Key::PageUp),
+                NamedKey::PageDown => Some(input::Key::PageDown),
+                NamedKey::Insert => Some(input::Key::Insert),
+                NamedKey::Delete => Some(input::Key::Delete),
+                NamedKey::F1 => Some(input::Key::Function(1)),
+                NamedKey::F2 => Some(input::Key::Function(2)),
+                NamedKey::F3 => Some(input::Key::Function(3)),
+                NamedKey::F4 => Some(input::Key::Function(4)),
+                NamedKey::F5 => Some(input::Key::Function(5)),
+                NamedKey::F6 => Some(input::Key::Function(6)),
+                NamedKey::F7 => Some(input::Key::Function(7)),
+                NamedKey::F8 => Some(input::Key::Function(8)),
+                NamedKey::F9 => Some(input::Key::Function(9)),
+                NamedKey::F10 => Some(input::Key::Function(10)),
+                NamedKey::F11 => Some(input::Key::Function(11)),
+                NamedKey::F12 => Some(input::Key::Function(12)),
+                _ => None,
+            },
+            Key::Character(c) => {
+                let text = if alt
+                    && let PhysicalKey::Code(kc) = event.physical_key
                     && let Some(ascii) = physical_key_to_ascii(kc)
                 {
-                    self.pty_write(&[0x1b, ascii]);
+                    char::from(if shift {
+                        ascii.to_ascii_uppercase()
+                    } else {
+                        ascii
+                    })
+                    .to_string()
+                } else if !ctrl && !alt {
+                    event
+                        .text
+                        .as_ref()
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| c.to_string())
+                } else {
+                    c.to_string()
+                };
+                Some(input::Key::Text(text))
+            }
+            _ => None,
+        };
+        if let Some(key) = terminal_key {
+            if key == input::Key::Right
+                && !ctrl
+                && !alt
+                && !shift
+                && self.active().ghost_text.is_some()
+            {
+                self.accept_ghost();
+            } else {
+                let state = &self.active().terminal.state;
+                let bytes = input::encode(
+                    &key,
+                    input::Modifiers { shift, alt, ctrl },
+                    state.cursor_keys_app_mode,
+                    state.keyboard_flags,
+                );
+                if !bytes.is_empty() {
+                    self.active_mut().ghost_text = None;
+                    self.active_mut().terminal.state.snap_to_bottom();
+                    self.pty_write(&bytes);
                 }
             }
-            _ => {}
         }
 
         KeyAction::None
@@ -1706,6 +1700,7 @@ impl App {
         }
 
         let window = Arc::new(event_loop.create_window(attrs).unwrap());
+        window.set_ime_allowed(true);
         let window_id = window.id();
 
         // Set NSWindowTabbingModePreferred so tab bar always shows
@@ -1780,6 +1775,8 @@ impl App {
             split: None,
             modifiers: ModifiersState::empty(),
             cursor_pos: (-1., -1.),
+            pressed_mouse: None,
+            ime_preedit: String::new(),
             sel_anchor: None,
             selecting: false,
             sel_scroll: 0,
@@ -2002,6 +1999,7 @@ impl ApplicationHandler<AppEvent> for App {
         }
 
         let window = Arc::new(event_loop.create_window(attrs).unwrap());
+        window.set_ime_allowed(true);
         let window_id = window.id();
 
         let surface: wgpu::Surface<'static> = instance
@@ -2134,6 +2132,8 @@ impl ApplicationHandler<AppEvent> for App {
             split: None,
             modifiers: ModifiersState::empty(),
             cursor_pos: (-1., -1.),
+            pressed_mouse: None,
+            ime_preedit: String::new(),
             sel_anchor: None,
             selecting: false,
             sel_scroll: 0,
@@ -2253,6 +2253,21 @@ impl ApplicationHandler<AppEvent> for App {
                 }
             }
 
+            WindowEvent::Ime(event) => {
+                if let Some(tw) = self.windows.get_mut(&window_id) {
+                    match event {
+                        winit::event::Ime::Commit(text) => {
+                            tw.ime_preedit.clear();
+                            tw.pty_write(text.as_bytes());
+                        }
+                        winit::event::Ime::Preedit(text, _) => tw.ime_preedit = text,
+                        winit::event::Ime::Disabled => tw.ime_preedit.clear(),
+                        _ => {}
+                    }
+                    tw.window.request_redraw();
+                }
+            }
+
             WindowEvent::KeyboardInput { event, .. } => {
                 let action = if let Some(tw) = self.windows.get_mut(&window_id) {
                     let a = tw.handle_key(event);
@@ -2317,6 +2332,23 @@ impl ApplicationHandler<AppEvent> for App {
                 if let Some(tw) = self.windows.get_mut(&window_id) {
                     tw.cursor_pos = (position.x, position.y);
                     tw.update_cursor_icon();
+                    if !tw.selecting
+                        && !tw.modifiers.shift_key()
+                        && let Some((pi, row, col)) = tw.pixel_to_pane_cell(position.x, position.y)
+                        && pi == tw.active_pane
+                    {
+                        let state = &tw.panes[pi].terminal.state;
+                        if let Some(report) = input::mouse_motion(
+                            state.mouse_mode,
+                            state.mouse_sgr,
+                            tw.pressed_mouse,
+                            row,
+                            col,
+                            mouse_modifiers(tw.modifiers),
+                        ) {
+                            tw.panes[pi].write(&report);
+                        }
+                    }
 
                     if tw.selecting {
                         if let Some(anchor) = tw.sel_anchor {
@@ -2437,17 +2469,21 @@ impl ApplicationHandler<AppEvent> for App {
 
                     if !opened {
                         let pane_cell = tw.pixel_to_pane_cell(mx, my);
-                        let mouse_report = pane_cell.and_then(|(pi, row, col)| {
-                            mouse_button_report(
-                                &tw.panes[pi].terminal.state,
-                                0,
-                                true,
-                                Some((row, col)),
-                            )
-                            .map(|report| (pi, report))
-                        });
+                        let mouse_report = pane_cell
+                            .filter(|_| !tw.modifiers.shift_key())
+                            .and_then(|(pi, row, col)| {
+                                mouse_button_report_mods(
+                                    &tw.panes[pi].terminal.state,
+                                    0,
+                                    true,
+                                    Some((row, col)),
+                                    mouse_modifiers(tw.modifiers),
+                                )
+                                .map(|report| (pi, report))
+                            });
                         if let Some((pi, report)) = mouse_report {
                             tw.set_active_pane(pi);
+                            tw.pressed_mouse = Some(0);
                             tw.selecting = false;
                             tw.sel_anchor = None;
                             tw.sel_scroll = 0;
@@ -2479,15 +2515,17 @@ impl ApplicationHandler<AppEvent> for App {
             } => {
                 if let Some(tw) = self.windows.get_mut(&window_id) {
                     let (mx, my) = tw.cursor_pos;
+                    tw.pressed_mouse = None;
                     let report = tw
                         .pixel_to_pane_cell(mx, my)
-                        .filter(|(pi, _, _)| *pi == tw.active_pane)
+                        .filter(|(pi, _, _)| *pi == tw.active_pane && !tw.modifiers.shift_key())
                         .and_then(|(pi, row, col)| {
-                            mouse_button_report(
+                            mouse_button_report_mods(
                                 &tw.panes[pi].terminal.state,
                                 0,
                                 false,
                                 Some((row, col)),
+                                mouse_modifiers(tw.modifiers),
                             )
                         });
                     if let Some(report) = report {
@@ -2503,30 +2541,64 @@ impl ApplicationHandler<AppEvent> for App {
                 }
             }
 
+            WindowEvent::MouseInput { state, button, .. }
+                if matches!(
+                    button,
+                    winit::event::MouseButton::Right | winit::event::MouseButton::Middle
+                ) =>
+            {
+                if let Some(tw) = self.windows.get_mut(&window_id)
+                    && !tw.modifiers.shift_key()
+                    && let Some((pi, row, col)) =
+                        tw.pixel_to_pane_cell(tw.cursor_pos.0, tw.cursor_pos.1)
+                {
+                    let button = if button == winit::event::MouseButton::Middle {
+                        1
+                    } else {
+                        2
+                    };
+                    let pressed = state == ElementState::Pressed;
+                    if let Some(report) = mouse_button_report_mods(
+                        &tw.panes[pi].terminal.state,
+                        button,
+                        pressed,
+                        Some((row, col)),
+                        mouse_modifiers(tw.modifiers),
+                    ) {
+                        tw.set_active_pane(pi);
+                        tw.pressed_mouse = if pressed { Some(button) } else { None };
+                        tw.panes[pi].write(&report);
+                    }
+                }
+            }
+
             WindowEvent::MouseWheel { delta, .. } => {
                 if let Some(tw) = self.windows.get_mut(&window_id) {
                     let lines =
                         mouse_wheel_lines(&delta, tw.renderer.cell_height, &mut tw.scroll_frac);
+                    let mut target = tw.active_pane;
                     let cell = if lines != 0 {
                         let (mx, my) = tw.cursor_pos;
-                        tw.pixel_to_pane_cell(mx, my)
-                            .map(|(_, row, col)| (row, col))
+                        tw.pixel_to_pane_cell(mx, my).map(|(pi, row, col)| {
+                            target = pi;
+                            (row, col)
+                        })
                     } else {
                         None
                     };
                     let action = {
-                        let state = &tw.panes[tw.active_pane].terminal.state;
+                        let state = &tw.panes[target].terminal.state;
                         mouse_wheel_action(state, lines, cell)
                     };
                     match action {
                         MouseWheelAction::None => {}
                         MouseWheelAction::LocalViewport(lines) => {
-                            tw.active_mut().terminal.state.scroll_viewport(lines);
+                            tw.panes[target].terminal.state.scroll_viewport(lines);
                             tw.window.request_redraw();
                         }
                         MouseWheelAction::PtyWrites(writes) => {
                             for seq in writes {
-                                tw.panes[tw.active_pane].write(&seq);
+                                tw.panes[target].write(&seq);
                             }
                         }
                     }
@@ -3035,7 +3107,7 @@ fn build_shell_env_plan(
             "ZDOTDIR".to_string(),
             zdotdir.to_string_lossy().into_owned(),
         ),
-        ("TERM_PROGRAM".to_string(), "ghostty".to_string()),
+        ("TERM_PROGRAM".to_string(), "term".to_string()),
     ];
     if !has_lang {
         env.push(("LANG".to_string(), "en_US.UTF-8".to_string()));
@@ -4133,7 +4205,7 @@ mod tests {
         );
         assert!(
             plan.env
-                .contains(&(String::from("TERM_PROGRAM"), String::from("ghostty")))
+                .contains(&(String::from("TERM_PROGRAM"), String::from("term")))
         );
         assert!(
             plan.env
