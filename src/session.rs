@@ -55,6 +55,8 @@ pub struct SavedPane {
     pub title: String,
     #[serde(default)]
     pub tmux_session: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
 }
 
 /// Unknown foreground state is treated conservatively for close/update policy.
@@ -161,11 +163,13 @@ mod tests {
                         cwd: "/Users/alice".to_string(),
                         title: "alice".to_string(),
                         tmux_session: None,
+                        label: None,
                     },
                     SavedPane {
                         cwd: "/tmp".to_string(),
                         title: "tmp".to_string(),
                         tmux_session: Some("term-test".into()),
+                        label: Some("build".into()),
                     },
                 ],
             }],
