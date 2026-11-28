@@ -1,5 +1,6 @@
 use crate::config::*;
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthChar;
 use vte::{Params, Perform};
 
@@ -145,6 +146,7 @@ pub struct TerminalState {
     /// DECSCUSR cursor shape. 0/1=blinking block, 2=steady block,
     /// 3=blinking underline, 4=steady underline, 5=blinking bar, 6=steady bar.
     pub cursor_shape: u8,
+    pub cursor_visible: bool,
     /// Whether focus-in/out events are enabled (?1004h).
     pub focus_tracking: bool,
     /// Whether any mouse tracking mode is active (?1000h/?1002h/?1003h).
@@ -237,6 +239,7 @@ impl TerminalState {
             bracketed_paste: false,
             cursor_keys_app_mode: false,
             cursor_shape: 0,
+            cursor_visible: true,
             focus_tracking: false,
             mouse_tracking: false,
             mouse_sgr: false,
@@ -312,6 +315,39 @@ impl TerminalState {
 
     pub fn is_scrolled_back(&self) -> bool {
         self.viewport_offset > 0
+    }
+
+    pub fn cursor_blinks(&self) -> bool {
+        matches!(self.cursor_shape, 0 | 1 | 3 | 5)
+    }
+
+    /// Keep the last committed screen during a synchronized update. Only
+    /// visible history cells are copied; empty history rows retain scrollbar
+    /// geometry without cloning megabytes of off-screen text every frame.
+    fn presentation_snapshot(&self) -> Self {
+        let mut snapshot = Self::new(self.cols, self.rows);
+        snapshot.grid = self.grid.clone();
+        snapshot.grid_wrapped = self.grid_wrapped.clone();
+        snapshot
+            .scrollback
+            .resize(self.scrollback.len(), Vec::new());
+        snapshot
+            .scrollback_wrapped
+            .resize(self.scrollback.len(), false);
+        let start = self.scrollback.len().saturating_sub(self.viewport_offset);
+        let end = (start + self.rows).min(self.scrollback.len());
+        for i in start..end {
+            snapshot.scrollback[i] = self.scrollback[i].clone();
+            snapshot.scrollback_wrapped[i] = self.scrollback_wrapped[i];
+        }
+        snapshot.viewport_offset = self.viewport_offset;
+        snapshot.generation = self.generation;
+        snapshot.cursor_row = self.cursor_row;
+        snapshot.cursor_col = self.cursor_col;
+        snapshot.cursor_shape = self.cursor_shape;
+        snapshot.cursor_visible = self.cursor_visible;
+        snapshot.alt_screen = self.alt_screen;
+        snapshot
     }
 
     /// Return the cell at visual row `row` (0 = top of current viewport), column `col`.
@@ -1280,6 +1316,19 @@ impl Perform for TerminalState {
             // DECSTR — soft terminal reset: CSI ! p
             (b'!', 'p') => self.reset_soft(),
             // Private modes
+            (b'?', 'p') if intermediates == b"?$" => {
+                let enabled = match p0 {
+                    7 => Some(self.auto_wrap),
+                    25 => Some(self.cursor_visible),
+                    1004 => Some(self.focus_tracking),
+                    2004 => Some(self.bracketed_paste),
+                    2026 => Some(self.sync_output),
+                    _ => None,
+                };
+                let status = enabled.map_or(0, |enabled| if enabled { 1 } else { 2 });
+                self.pending_responses
+                    .push(format!("\x1b[?{p0};{status}$y").into_bytes());
+            }
             (b'?', 'h') => {
                 for &param in &p {
                     if std::env::var_os("TERM_DEBUG_OSC8").is_some() {
@@ -1288,6 +1337,7 @@ impl Perform for TerminalState {
                     match param {
                         1 => self.cursor_keys_app_mode = true,
                         7 => self.auto_wrap = true,
+                        25 => self.cursor_visible = true,
                         1000 | 1002 | 1003 => self.mouse_tracking = true,
                         1004 => self.focus_tracking = true,
                         1006 => self.mouse_sgr = true,
@@ -1307,6 +1357,7 @@ impl Perform for TerminalState {
                             self.auto_wrap = false;
                             self.wrap_next = false;
                         }
+                        25 => self.cursor_visible = false,
                         1000 | 1002 | 1003 => self.mouse_tracking = false,
                         1004 => self.focus_tracking = false,
                         1006 => self.mouse_sgr = false,
@@ -1495,6 +1546,9 @@ impl TerminalState {
         self.scroll_bottom = self.rows.saturating_sub(1);
         self.cursor_keys_app_mode = false;
         self.cursor_shape = 0;
+        self.cursor_visible = true;
+        self.focus_tracking = false;
+        self.sync_output = false;
         self.mouse_tracking = false;
         self.mouse_sgr = false;
         self.insert_mode = false;
@@ -1506,6 +1560,8 @@ impl TerminalState {
 pub struct Terminal {
     parser: vte::Parser,
     pub state: TerminalState,
+    committed: Option<Box<TerminalState>>,
+    sync_deadline: Option<Instant>,
 }
 
 impl Terminal {
@@ -1513,18 +1569,57 @@ impl Terminal {
         Self {
             parser: vte::Parser::new(),
             state: TerminalState::new(cols, rows),
+            committed: None,
+            sync_deadline: None,
         }
     }
 
     pub fn process(&mut self, bytes: &[u8]) {
+        self.process_at(bytes, Instant::now());
+    }
+
+    pub fn process_at(&mut self, bytes: &[u8], now: Instant) {
+        self.expire_sync(now);
         for &b in bytes {
+            let was_sync = self.state.sync_output;
             self.parser.advance(&mut self.state, b);
+            if !was_sync && self.state.sync_output {
+                self.committed = Some(Box::new(self.state.presentation_snapshot()));
+                self.sync_deadline = Some(now + Duration::from_secs(1));
+            } else if was_sync && !self.state.sync_output {
+                self.committed = None;
+                self.sync_deadline = None;
+            }
         }
         self.state.generation = self.state.generation.wrapping_add(1);
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
+        self.committed = None;
+        self.sync_deadline = None;
+        self.state.sync_output = false;
         self.state.resize(cols, rows);
+    }
+
+    /// All redraw sources, including cursor blink and other panes, must use
+    /// this view instead of exposing an application's partially-written frame.
+    pub fn display_state(&self) -> &TerminalState {
+        self.committed.as_deref().unwrap_or(&self.state)
+    }
+
+    pub fn sync_deadline(&self) -> Option<Instant> {
+        self.sync_deadline
+    }
+
+    pub fn expire_sync(&mut self, now: Instant) -> bool {
+        if self.sync_deadline.is_some_and(|deadline| now >= deadline) {
+            self.committed = None;
+            self.sync_deadline = None;
+            self.state.sync_output = false;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -1532,6 +1627,42 @@ impl Terminal {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn synchronized_output_exposes_only_committed_frames_and_recovers() {
+        let mut term = Terminal::new(20, 3);
+        let now = Instant::now();
+        term.process_at(b"before\x1b[?2026h\rpartial", now);
+        assert_eq!(row_text(&term.display_state().grid[0]), "before");
+        assert_eq!(row_text(&term.state.grid[0]), "partial");
+        assert!(!term.expire_sync(now + Duration::from_millis(999)));
+        assert!(term.expire_sync(now + Duration::from_secs(1)));
+        assert_eq!(row_text(&term.display_state().grid[0]), "partial");
+        assert!(!term.state.sync_output);
+        term.process_at(b"\x1b[?2026h\rcomplete\x1b[?2026l", now);
+        assert_eq!(row_text(&term.display_state().grid[0]), "complete");
+        assert!(term.sync_deadline().is_none());
+    }
+
+    #[test]
+    fn resize_releases_synchronized_frame_and_cursor_modes_are_reported() {
+        let mut term = Terminal::new(20, 3);
+        term.process(b"\x1b[?25l\x1b[?2026hpartial");
+        assert!(!term.state.cursor_visible);
+        term.resize(10, 3);
+        assert!(!term.state.sync_output);
+        assert!(term.sync_deadline().is_none());
+        term.process(b"\x1b[?2026$p\x1b[?25$p");
+        assert_eq!(
+            term.state.pending_responses,
+            vec![b"\x1b[?2026;2$y".to_vec(), b"\x1b[?25;2$y".to_vec()]
+        );
+        term.process(b"\x1b[?25h\x1b[2 q");
+        assert!(term.state.cursor_visible);
+        assert!(!term.state.cursor_blinks());
+        term.process(b"\x1b[5 q");
+        assert!(term.state.cursor_blinks());
+    }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 

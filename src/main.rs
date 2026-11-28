@@ -188,7 +188,7 @@ impl Pane {
             &mut self.url_cache_gen,
             &mut self.url_cache_viewport_offset,
             &mut self.url_cache_dims,
-            &self.terminal.state,
+            self.terminal.display_state(),
             vis_rows,
             vis_cols,
         )
@@ -980,16 +980,16 @@ impl TerminalWindow {
                 break;
             }
             let (ox, oy, pw, ph) = rects[i];
-            let sel = pane
-                .selection
-                .map(|s| s.to_viewport(pane.terminal.state.viewport_offset));
+            let state = pane.terminal.display_state();
+            let sel = pane.selection.map(|s| s.to_viewport(state.viewport_offset));
             pane_views.push(PaneView {
                 x: ox,
                 y: oy,
                 width: pw,
                 height: ph,
-                state: &pane.terminal.state,
-                show_cursor: (i == self.active_pane) && self.cursor_visible,
+                state,
+                show_cursor: (i == self.active_pane)
+                    && (self.cursor_visible || !state.cursor_blinks()),
                 ghost: pane.ghost_text.as_deref(),
                 selection: sel,
                 url_underlines: &url_ulines[i],
@@ -2555,6 +2555,14 @@ impl ApplicationHandler<AppEvent> for App {
         let mut earliest_deadline = now + BLINK_PERIOD;
 
         for tw in self.windows.values_mut() {
+            for pane in &mut tw.panes {
+                if pane.terminal.expire_sync(now) {
+                    tw.window.request_redraw();
+                }
+                if let Some(deadline) = pane.terminal.sync_deadline() {
+                    earliest_deadline = earliest_deadline.min(deadline);
+                }
+            }
             // Cursor blink
             if update_cursor_blink(
                 &mut tw.cursor_visible,

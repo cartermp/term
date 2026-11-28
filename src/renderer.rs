@@ -1530,13 +1530,14 @@ impl Renderer {
 
             if !pane.state.is_scrolled_back()
                 && pane.show_cursor
+                && pane.state.cursor_visible
                 && pane.state.cursor_row < vis_rows
                 && pane.state.cursor_col < vis_cols
             {
                 let px = ox + pane.state.cursor_col as f32 * cw;
                 let py = oy + pane.state.cursor_row as f32 * ch;
                 match pane.state.cursor_shape {
-                    1 | 2 => {
+                    0..=2 => {
                         push_rect(
                             &mut self.dynamic_fg_rects,
                             px,
