@@ -1,0 +1,8 @@
+{"type": "metadata", "source": "synthetic reviewed protocol regression; not a captured Claude/Copilot session", "schema": 1}
+{"type": "resize", "cols": 40, "rows": 5}
+{"type": "output", "data_base64": "G1s/MTA0OWgbWz8yMDA0aBtbPzI1bBtbPzIwMjZoG1tIG1sySldvcmtpbmcuLi4NCkFwcHJvdmUgY2hhbmdlcz8NCj4geWVz"}
+{"type": "checkpoint", "expected": {"rows": ["Working...", "Approve changes?", "> yes", "", ""], "cursor": [2, 5]}}
+{"type": "output", "data_base64": "G1s/MjAyNmwbWzI7MUgbWzJLQXBwcm92ZWQbWz8yNWg="}
+{"type": "checkpoint", "expected": {"rows": ["Working...", "Approved", "> yes", "", ""], "cursor": [1, 8]}}
+{"type": "output", "data_base64": "G1s/MjAwNGwbWz8xMDQ5bA=="}
+{"type": "checkpoint", "expected": {"rows": ["", "", "", "", ""], "cursor": [0, 0]}}

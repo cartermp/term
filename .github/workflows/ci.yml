@@ -10,13 +10,24 @@ env:
 
 jobs:
   core:
-    name: Portable core
+    name: Portable tests and reference compatibility
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked --lib
+      - run: sudo apt-get update && sudo apt-get install -y tmux
+      - run: cargo build --locked --all-targets
+      - run: cargo test --locked --all-targets
+      - run: cargo test --locked --test tmux_session -- --ignored
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: tools/terminal-reference/package-lock.json
+      - run: npm ci --prefix tools/terminal-reference --ignore-scripts
+      - run: npm run --prefix tools/terminal-reference check
+      - run: python3 -m py_compile scripts/record-tui.py scripts/tui-smoke.py
 
   test:
     name: Test
@@ -34,8 +45,14 @@ jobs:
       - name: Build
         run: cargo build --locked --all-targets
 
+      - name: Install optional persistent-session backend
+        run: command -v tmux || brew install tmux
+
       - name: Test
         run: cargo test --locked
+
+      - name: Persistent-session reconnect
+        run: cargo test --locked --test tmux_session -- --ignored
 
       - name: Cache
         uses: Swatinem/rust-cache@v2

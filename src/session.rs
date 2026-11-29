@@ -93,7 +93,7 @@ pub fn save(session: &SavedSession) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("{}.json.tmp", std::process::id()));
     let bytes = serde_json::to_vec_pretty(session)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     std::fs::write(&tmp, &bytes)?;

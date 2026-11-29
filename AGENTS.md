@@ -2,7 +2,7 @@
 
 ## Project
 
-`term` — a Mac-native terminal emulator in Rust. Runs zsh inside a PTY, parses VT/ANSI escape codes, and renders to a GPU-accelerated Metal surface (wgpu) using the Catppuccin Mocha color theme.
+`term` — a Mac-native terminal emulator in Rust. Runs zsh inside a PTY (optionally attached through tmux), parses VT/ANSI escape codes, and renders to a GPU-accelerated Metal surface (wgpu) with a neutral dark palette.
 
 Four binaries are built by `cargo build`:
 - `term` — the terminal emulator
@@ -18,7 +18,7 @@ cargo build --release # release build (use for performance work)
 cargo test            # run all tests
 ```
 
-Dependencies are fetched automatically by cargo. No other setup required.
+Dependencies are fetched automatically by cargo. The app requires macOS; portable tests and helper tools also compile on Linux. Optional persistent sessions require tmux. See docs/development-validation.md for trace recording, independent reference checks and native validation.
 
 ## Testing
 
@@ -67,7 +67,8 @@ assets/
 
 ## Threading model
 
-- **Main thread**: winit event loop, rendering, keyboard input, PTY writes.
+- **Main thread**: winit event loop, terminal parsing, rendering and keyboard input.
+- **Writer thread** (one per pane): consumes the bounded input queue in pty_input.rs; blocking OS writes must never run in the event loop.
 - **Reader thread** (one per tab): blocking `Read` on PTY master; sends `AppEvent::PtyData` via `EventLoopProxy`. Never touches the terminal grid directly.
 
 Do not add shared mutable state across threads. Route all PTY output through `AppEvent`.
@@ -113,7 +114,7 @@ To send a response back to the PTY (e.g. cursor position report, OSC 52 reply), 
 `setup_shell_env(&mut CommandBuilder)` in `main.rs`:
 1. Creates a temp `ZDOTDIR` (`/tmp/term_zsh_{pid}/`) with `.zshenv` and `.zshrc`.
 2. `.zshrc` sources the user's real config, then defines `cat` → `tcat`, `json` → `tjson "$@"`, sets `GIT_PAGER=tdiff`, installs ZLE + chpwd + precmd/preexec hooks.
-3. Sets `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=ghostty`.
+3. Sets `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=term`. Advertise only supported protocol features; never impersonate another terminal.
 4. Sets `LANG=en_US.UTF-8` and `LC_ALL=en_US.UTF-8` if not already in the environment. This is required when `term` is launched from Finder/launchd (no inherited locale); without it, macOS defaults to Mac Roman and zsh re-encodes UTF-8 bytes as Mac Roman–decoded Unicode, producing garbled multi-byte characters.
 
 ## `tjson` PTY mode
@@ -139,7 +140,7 @@ All colors live in `src/config.rs`:
 
 ## Changing font size
 
-Edit `FONT_SIZE_PT` in `src/config.rs`. The renderer scales by the window's DPI factor.
+Cmd+plus/minus/0 updates persisted font size. `FONT_SIZE_PT` in src/config.rs is the default; the renderer scales it by DPI and resizes the PTY after zoom/display changes.
 
 ## Common pitfalls
 
@@ -170,3 +171,16 @@ This repository uses the Knowledge Base at [https://github.com/cartermp/term](ht
 
 Generated knowledge tracks the code. When the knowledge and code disagree, trust the code.
 <!-- github-knowledge-base-end -->
+
+## Current reliability contracts
+
+- Synchronized output uses Terminal::display_state() for every redraw source,
+  with a one-second recovery timeout. Do not render live partial frames.
+- Input encoders in input.rs are pure and tested. Extended keys require negotiation.
+- Clipboard reads use clipboard.rs policy and a one-shot user paste gesture.
+- Closing busy plain sessions requires confirmation; the updater never kills a
+  live app and waits for a saved layout plus graceful-exit permission.
+- Fonts use bundled regular/bold/italic faces, lazy system fallback and a visible
+  replacement. Atlas keys include font identity.
+- Capture actual CLI versions before claiming Claude/Copilot compatibility.
+  Portable tests or macOS cross-checks do not prove native pixels or UI behavior.

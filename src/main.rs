@@ -25,6 +25,7 @@ use terminal::Terminal;
 use updater::UpdateCheck;
 
 #[derive(Debug)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 enum AppEvent {
     PtyReady { pane_id: u64 },
     PtyExit { pane_id: u64 },
@@ -1557,6 +1558,7 @@ struct App {
     pane_to_window: HashMap<u64, WindowId>,
     next_pane_id: u64,
     proxy: EventLoopProxy<AppEvent>,
+    #[cfg(target_os = "macos")]
     tabbing_id: String,
     background: BackgroundAppearance,
     preferences: preferences::Preferences,
@@ -1596,6 +1598,7 @@ impl App {
             pane_to_window: HashMap::new(),
             next_pane_id: 0,
             proxy,
+            #[cfg(target_os = "macos")]
             tabbing_id: format!("term-{}", std::process::id()),
             background: preferences.background(),
             preferences,
@@ -1757,13 +1760,13 @@ impl App {
         });
     }
 
-    fn finish_update_check(&mut self, result: Result<UpdateCheck, String>) {
+    fn finish_update_check(&mut self, _result: Result<UpdateCheck, String>) {
         self.checking_for_updates = false;
         #[cfg(target_os = "macos")]
         platform::set_update_menu_checking(false);
 
         #[cfg(target_os = "macos")]
-        match result {
+        match _result {
             Ok(UpdateCheck::NoUpdateNeeded {
                 current_version,
                 latest_version,
@@ -1855,11 +1858,15 @@ impl App {
                     )
                 })
             });
-        let mut cmd = CommandBuilder::new(if tmux_session.is_some() {
-            "tmux"
+        let program = if tmux_session.is_some() {
+            ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux"]
+                .into_iter()
+                .find(|path| Path::new(path).is_file())
+                .unwrap_or("tmux")
         } else {
             "zsh"
-        });
+        };
+        let mut cmd = CommandBuilder::new(program);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         // Honour a saved CWD when present and the directory still exists.
@@ -1888,7 +1895,14 @@ impl App {
         let mut child = match pair.slave.spawn_command(cmd) {
             Ok(child) => child,
             Err(e) => {
-                eprintln!("spawn zsh: {e}");
+                eprintln!("start session: {e}");
+                #[cfg(target_os = "macos")]
+                platform::show_error_alert(
+                    "Cannot Start Session",
+                    &format!(
+                        "{e}\n\nIf --tmux is enabled, install tmux first (brew install tmux)."
+                    ),
+                );
                 return None;
             }
         };
@@ -1964,7 +1978,7 @@ impl App {
         };
 
         // Find an existing window to group with
-        let existing_ns_view: Option<*mut std::ffi::c_void> = {
+        let _existing_ns_view: Option<*mut std::ffi::c_void> = {
             #[cfg(target_os = "macos")]
             {
                 self.windows
@@ -1978,6 +1992,7 @@ impl App {
             }
         };
 
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut attrs = terminal_window_attributes(saved);
 
         #[cfg(target_os = "macos")]
@@ -2006,7 +2021,7 @@ impl App {
 
         // Add as native tab to existing window group
         #[cfg(target_os = "macos")]
-        if let (Some(existing), Some(ns_view)) = (existing_ns_view, ns_view_ptr(&window)) {
+        if let (Some(existing), Some(ns_view)) = (_existing_ns_view, ns_view_ptr(&window)) {
             platform::add_window_as_tab(existing, ns_view);
         }
 
@@ -2329,6 +2344,7 @@ impl ApplicationHandler<AppEvent> for App {
             .and_then(|saved| saved.windows.first())
             .cloned();
 
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut attrs = terminal_window_attributes(first_saved.as_ref());
 
         #[cfg(target_os = "macos")]
@@ -2712,12 +2728,12 @@ impl ApplicationHandler<AppEvent> for App {
                             platform::select_next_tab(ns_view);
                         }
                     }
-                    KeyAction::SelectTab(n) => {
+                    KeyAction::SelectTab(_n) => {
                         #[cfg(target_os = "macos")]
                         if let Some(tw) = self.windows.get(&window_id)
                             && let Some(ns_view) = ns_view_ptr(&tw.window)
                         {
-                            platform::select_tab_at_index(ns_view, n);
+                            platform::select_tab_at_index(ns_view, _n);
                         }
                     }
                     KeyAction::SplitVertical => {
@@ -3644,6 +3660,17 @@ fn maybe_run_helper_mode() -> Option<i32> {
     let mut args = std::env::args();
     let _exe = args.next();
     match args.next().as_deref() {
+        Some("--help" | "-h") => {
+            println!(
+                "term [--tmux] [--restore-session]\n\n--tmux: keep pane jobs in persistent tmux sessions (requires tmux).\n--restore-session: restore the saved layout and reattach saved tmux sessions."
+            );
+            Some(0)
+        }
+        Some("--version") => {
+            println!("term {}", updater::current_version());
+            Some(0)
+        }
+
         Some("__suggest_command") => {
             let Some(query) = args.next() else {
                 eprintln!("term: missing command name for __suggest_command");

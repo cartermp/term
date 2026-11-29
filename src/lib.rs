@@ -12,4 +12,5 @@ pub mod renderer;
 pub mod search;
 pub mod session;
 pub mod terminal;
+pub mod trace;
 pub mod updater;

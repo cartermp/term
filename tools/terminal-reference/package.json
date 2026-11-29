@@ -1,0 +1,6 @@
+{
+  "name": "term-reference-tests",
+  "private": true,
+  "scripts": { "check": "node compare.cjs" },
+  "devDependencies": { "@xterm/headless": "5.5.0" }
+}
