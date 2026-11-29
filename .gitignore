@@ -1,1 +1,4 @@
 /target
+/tools/terminal-reference/node_modules
+/traces-local
+__pycache__/

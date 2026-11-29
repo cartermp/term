@@ -1,0 +1,4 @@
+{"type": "metadata", "source": "synthetic reviewed protocol regression; not a captured Claude/Copilot session", "schema": 1}
+{"type": "resize", "cols": 5, "rows": 3}
+{"type": "output", "data_base64": "QUJDREUbWzFEWA=="}
+{"type": "checkpoint", "expected": {"rows": ["ABCXE", "", ""], "cursor": [0, 4]}}

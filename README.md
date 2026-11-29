@@ -43,6 +43,8 @@ cargo test
 ./scripts/manual-smoke.sh
 ```
 
+See [development and validation](docs/development-validation.md) for portable CI, independent reference checks, real TUI recording, native smoke tests, and performance targets.
+
 Automated coverage includes inline unit tests, subprocess integration tests for `tcat` / `tdiff` / `tjson`, and property-style terminal tests that stress arbitrary byte streams plus mixed write/resize/scroll action sequences.
 
 `./scripts/manual-smoke.sh` creates a temporary fixture workspace with a sample Rust file, JSON fixture, URL fixture, and git diff, prints a macOS smoke checklist, then launches `term` in that workspace. Set `TERM_SMOKE_NO_LAUNCH=1` if you only want the workspace and checklist.
@@ -51,7 +53,7 @@ Automated coverage includes inline unit tests, subprocess integration tests for 
 
 - **GPU-accelerated rendering** — wgpu/Metal pipeline with batched instancing, static-frame reuse, and a multi-layer glyph atlas
 - **JetBrains Mono** — bundled font, no system font dependency
-- **Catppuccin Mocha** color theme throughout
+- **Neutral dark** terminal palette with saved background controls
 - **True-color support** — ANSI 8/16, 256-color, and 24-bit RGB
 - **Multiple tabs** — Cmd+T/W to open/close, Cmd+[/] or Cmd+1–9 to navigate, drag to reorder
 - **Native self-updates** — `Term -> Check for Updates...` verifies the release SHA-256, bundle identity/version, and code-signature structure before a staged install with rollback
@@ -120,11 +122,24 @@ some-cmd | json           # filter mode: reads stdin
 
 Lines that parse as JSON objects or arrays are pretty-printed with syntax color. All other output passes through unchanged. PTY mode is preferred for servers (like Next.js) that suppress their startup output when stdout is not a terminal.
 
+## Daily workflow controls
+
+- Cmd+F searches scrollback; Cmd+G / Cmd+Shift+G moves between matches.
+- Cmd+Shift+R names the current pane; Enter saves and Esc cancels.
+- Pane headers show background activity and history mode. Click a header,
+  Cmd+End, or Cmd+Shift+L to return to live output.
+- Cmd+plus/minus/0 changes or resets font size; font and background choices persist.
+- `term --tmux` starts persistent sessions when tmux is installed. Layout restore
+  reattaches them; ordinary sessions restore layout and directories only.
+- Busy close/quit actions can be cancelled. Updates wait for foreground commands
+  to finish before saving layout and restarting.
+- OSC 52 clipboard reads require a recent Ctrl+V by default; explicit Cmd+V text
+  and image-path paste remain available.
+
 ## Known gaps
 
 - No sixel or kitty image protocols
-- No search in scrollback
+- Glyph rendering is monochrome; unsupported color-font glyphs use a visible replacement
 - No custom keybinding config
 - No publisher-identity guarantee for self-updates until release builds use a private Apple signing identity (release digests and signature structure are still verified)
 - Grapheme handling covers combining marks, emoji modifiers, flags, and double-width cells, but is not yet a full Unicode grapheme-break implementation
-- Bold uses the same font face (no separate bold variant loaded)

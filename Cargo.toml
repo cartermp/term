@@ -27,6 +27,7 @@ winit = "0.30"
 wgpu = { version = "0.20", default-features = false, features = ["metal", "wgsl"] }
 pollster = "0.3"
 bytemuck = { version = "1", features = ["derive"] }
+base64 = "0.22"
 
 vte = "0.13"
 portable-pty = "0.8"
