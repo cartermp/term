@@ -167,6 +167,7 @@ struct Pane {
     pty_master: Box<dyn MasterPty>,
     pty_writer: pty_input::Input,
     input_error: Option<String>,
+    last_input: Instant,
     child_killer: Box<dyn ChildKiller + Send + Sync>,
     shell_pid: Option<u32>,
     tmux_session: Option<String>,
@@ -191,7 +192,8 @@ struct Pane {
 impl Pane {
     fn is_busy(&self) -> bool {
         self.tmux_session.is_none()
-            && (self.terminal.state.command_running
+            && (!self.terminal.state.input_buffer.is_empty()
+                || self.terminal.state.command_running
                 || session::foreground_is_busy(
                     self.shell_pid,
                     self.pty_master.process_group_leader(),
@@ -215,6 +217,7 @@ impl Pane {
         )
     }
     fn write(&mut self, data: &[u8]) {
+        self.last_input = Instant::now();
         self.input_error = self
             .pty_writer
             .send(data)
@@ -610,10 +613,11 @@ fn mouse_wheel_action(
     }
 
     if state.is_alt_screen() {
-        let seq = if lines > 0 {
-            b"\x1bOA".to_vec()
-        } else {
-            b"\x1bOB".to_vec()
+        let seq = match (lines > 0, state.cursor_keys_app_mode) {
+            (true, true) => b"\x1bOA".to_vec(),
+            (false, true) => b"\x1bOB".to_vec(),
+            (true, false) => b"\x1b[A".to_vec(),
+            (false, false) => b"\x1b[B".to_vec(),
         };
         return MouseWheelAction::PtyWrites(
             std::iter::repeat_n(seq, lines.unsigned_abs() as usize).collect(),
@@ -828,7 +832,7 @@ impl TerminalWindow {
         let cur = self.active().terminal.state.input_cursor;
         let ghost = self.panes[self.active_pane]
             .engine
-            .ghost(&buf, cur >= buf.len())
+            .ghost(&buf, cur >= buf.chars().count())
             .map(|s| s.to_string());
         self.panes[self.active_pane].ghost_text = ghost;
     }
@@ -871,7 +875,7 @@ impl TerminalWindow {
             Some(s) => s,
             None => return String::new(),
         };
-        let state = &pane.terminal.state;
+        let state = pane.terminal.display_state();
         let (r0, c0, r1, c1) = sel.to_viewport(state.viewport_offset);
         selection_text_for_range(state, (r0, c0, r1, c1))
     }
@@ -919,7 +923,12 @@ impl TerminalWindow {
                     // OSC 8 hyperlink first — apps (e.g. copilot-cli, gh)
                     // opt into these explicitly, so treat the whole cell run
                     // as clickable regardless of visible text.
-                    let osc8 = self.panes[pi].terminal.state.visual_cell(row, col).link_id != 0;
+                    let osc8 = self.panes[pi]
+                        .terminal
+                        .display_state()
+                        .visual_cell(row, col)
+                        .link_id
+                        != 0;
                     if osc8 {
                         return true;
                     }
@@ -1944,6 +1953,7 @@ impl App {
             pty_master: pair.master,
             pty_writer: pty_input::Input::spawn(writer),
             input_error: None,
+            last_input: Instant::now(),
             child_killer,
             shell_pid,
             tmux_session,
@@ -2866,10 +2876,16 @@ impl ApplicationHandler<AppEvent> for App {
                             let vis_rows = (ph as usize / tw.renderer.cell_height).max(1);
                             // Check OSC 8 link first (higher priority than raw URL detection).
                             let osc8_url = {
-                                let cell = tw.panes[pi].terminal.state.visual_cell(row, col);
+                                let cell =
+                                    tw.panes[pi].terminal.display_state().visual_cell(row, col);
                                 if cell.link_id != 0 {
                                     let idx = (cell.link_id as usize).saturating_sub(1);
-                                    tw.panes[pi].terminal.state.links.get(idx).cloned()
+                                    tw.panes[pi]
+                                        .terminal
+                                        .display_state()
+                                        .links
+                                        .get(idx)
+                                        .cloned()
                                 } else {
                                     None
                                 }
@@ -2946,10 +2962,24 @@ impl ApplicationHandler<AppEvent> for App {
             } => {
                 if let Some(tw) = self.windows.get_mut(&window_id) {
                     let (mx, my) = tw.cursor_pos;
-                    tw.pressed_mouse = None;
+                    let was_pressed = tw.pressed_mouse.take();
+                    let fallback = was_pressed.map(|_| {
+                        let (x, y, w, h) = tw.pane_rects()[tw.active_pane];
+                        let col =
+                            (((mx - x as f64).max(0.)) / tw.renderer.cell_width as f64) as usize;
+                        let row =
+                            (((my - y as f64).max(0.)) / tw.renderer.cell_height as f64) as usize;
+                        (
+                            tw.active_pane,
+                            row.min((h as usize / tw.renderer.cell_height).max(1) - 1),
+                            col.min((w as usize / tw.renderer.cell_width).max(1) - 1),
+                        )
+                    });
                     let report = tw
                         .pixel_to_pane_cell(mx, my)
-                        .filter(|(pi, _, _)| *pi == tw.active_pane && !tw.modifiers.shift_key())
+                        .filter(|(pi, _, _)| *pi == tw.active_pane)
+                        .or(fallback)
+                        .filter(|_| was_pressed.is_some() || !tw.modifiers.shift_key())
                         .and_then(|(pi, row, col)| {
                             mouse_button_report_mods(
                                 &tw.panes[pi].terminal.state,
@@ -3051,6 +3081,10 @@ impl ApplicationHandler<AppEvent> for App {
             }
         } else if self.pending_update.as_ref().is_some_and(|job| job.ready())
             && self.busy_count() == 0
+            && self.windows.values().flat_map(|tw| &tw.panes).all(|pane| {
+                pane.tmux_session.is_some()
+                    || now.duration_since(pane.last_input) >= Duration::from_secs(1)
+            })
         {
             let saved = self.save_session_now();
             if let Some(job) = self.pending_update.take() {
@@ -3555,8 +3589,8 @@ fn build_shell_bootstrap_files(home: &str, tools: &ShellTools) -> ShellBootstrap
     };
 
     let zle_hooks = r#"
-_term_buf_report() { printf '\033]9001;%s\034%d\033\\' "$BUFFER" "$CURSOR"; }
-_term_preexec_clear() { printf '\033]9001;\034\033\\'; }
+_term_buf_report() { printf '\033]9002;%d;%s\033\\' "$CURSOR" "$BUFFER"; }
+_term_preexec_clear() { printf '\033]9002;0;\033\\'; }
 _term_command_start() { printf '\033]133;C\033\\'; }
 _term_command_end() { printf '\033]133;D;%d\033\\' "$?"; }
 _term_chpwd() { printf '\033]7;file://%s%s\033\\' "$HOST" "$PWD"; }
@@ -4559,10 +4593,15 @@ mod tests {
     #[test]
     fn mouse_wheel_action_alt_screen_uses_application_cursor_keys() {
         let mut term = Terminal::new(80, 24);
-        term.process(b"\x1b[?1049h");
+        term.process(b"\x1b[?1049h\x1b[?1h");
         assert_eq!(
             mouse_wheel_action(&term.state, -2, None),
             MouseWheelAction::PtyWrites(vec![b"\x1bOB".to_vec(), b"\x1bOB".to_vec()])
+        );
+        term.process(b"\x1b[?1l");
+        assert_eq!(
+            mouse_wheel_action(&term.state, 1, None),
+            MouseWheelAction::PtyWrites(vec![b"\x1b[A".to_vec()])
         );
     }
 

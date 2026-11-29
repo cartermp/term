@@ -127,7 +127,7 @@ pub struct TerminalState {
     pub scroll_bottom: usize,
     pub title: String,
     pub pending_responses: Vec<Vec<u8>>,
-    /// Current shell input buffer (sent via OSC 9001 by the ZLE hook).
+    /// Current shell input buffer (OSC 9002 cursor-first framing; 9001 is legacy).
     pub input_buffer: String,
     pub command_running: bool,
     /// Cursor offset within `input_buffer` (0 = start).
@@ -348,8 +348,16 @@ impl TerminalState {
         snapshot
             .scrollback_wrapped
             .resize(self.scrollback.len(), false);
-        let start = self.scrollback.len().saturating_sub(self.viewport_offset);
-        let end = (start + self.rows).min(self.scrollback.len());
+        let mut start = self.scrollback.len().saturating_sub(self.viewport_offset);
+        let mut end = (start + self.rows).min(self.scrollback.len());
+        // Retain complete soft-wrapped lines crossing the viewport so frozen
+        // URL detection resolves the same target the user can see.
+        while start > 0 && self.scrollback_wrapped[start - 1] {
+            start -= 1;
+        }
+        while end > 0 && end < self.scrollback.len() && self.scrollback_wrapped[end - 1] {
+            end += 1;
+        }
         for i in start..end {
             snapshot.scrollback[i] = self.scrollback[i].clone();
             snapshot.scrollback_wrapped[i] = self.scrollback_wrapped[i];
@@ -361,6 +369,17 @@ impl TerminalState {
         snapshot.cursor_shape = self.cursor_shape;
         snapshot.cursor_visible = self.cursor_visible;
         snapshot.alt_screen = self.alt_screen;
+        snapshot.links.resize(self.links.len(), String::new());
+        for row in snapshot.grid.iter().chain(&snapshot.scrollback) {
+            for cell in row {
+                if cell.link_id != 0 {
+                    let index = cell.link_id as usize - 1;
+                    if snapshot.links[index].is_empty() {
+                        snapshot.links[index].clone_from(&self.links[index]);
+                    }
+                }
+            }
+        }
         snapshot
     }
 
@@ -1480,6 +1499,29 @@ impl Perform for TerminalState {
             return;
         }
         match params[0] {
+            b"9002" if params.len() >= 3 => {
+                // Cursor-first printable framing survives vte's OSC C0 filter.
+                let Some(cursor) = std::str::from_utf8(params[1])
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                else {
+                    return;
+                };
+                let buffer = params[2..]
+                    .iter()
+                    .filter_map(|p| std::str::from_utf8(p).ok())
+                    .collect::<Vec<_>>()
+                    .join(";");
+                if buffer.len() > 64 * 1024 {
+                    return;
+                }
+                let cursor = cursor.min(buffer.chars().count());
+                if self.input_buffer != buffer || self.input_cursor != cursor {
+                    self.input_buffer = buffer;
+                    self.input_cursor = cursor;
+                    self.ui_input_changed = true;
+                }
+            }
             b"133" => match params.get(1).copied() {
                 Some(b"C") => self.command_running = true,
                 Some(b"D") => self.command_running = false,
@@ -1692,6 +1734,33 @@ impl Terminal {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn shell_input_wire_format_survives_the_real_parser_with_unicode_and_semicolons() {
+        let mut term = Terminal::new(20, 3);
+        term.process("\x1b]9002;1;中;git\x1b\\".as_bytes());
+        assert_eq!(term.state.input_buffer, "中;git");
+        assert_eq!(term.state.input_cursor, 1);
+        term.process(b"\x1b]9002;0;\x1b\\");
+        assert_eq!(term.state.input_buffer, "");
+        assert_eq!(term.state.input_cursor, 0);
+    }
+
+    #[test]
+    fn synchronized_frame_keeps_its_visible_hyperlink_targets() {
+        let mut term = Terminal::new(30, 3);
+        term.process(b"\x1b]8;;https://before.example\x07shown\x1b]8;;\x07\x1b[?2026h\r\x1b]8;;https://after.example\x07new");
+        let frozen = term.display_state();
+        assert_eq!(row_text(&frozen.grid[0]), "shown");
+        assert_eq!(
+            frozen.links[frozen.grid[0][0].link_id as usize - 1],
+            "https://before.example"
+        );
+        assert_eq!(
+            term.state.links[term.state.grid[0][0].link_id as usize - 1],
+            "https://after.example"
+        );
+    }
 
     #[test]
     fn full_history_resize_preserves_logical_lines_and_styles() {
