@@ -536,6 +536,7 @@ fn is_block_char(c: char) -> bool {
 
 /// A single terminal pane to be drawn within the surface.
 pub struct PaneView<'a> {
+    pub label: Option<&'a str>,
     pub x: f32,
     pub y: f32,
     pub width: f32,
@@ -549,6 +550,7 @@ pub struct PaneView<'a> {
 
 #[derive(Clone, PartialEq, Eq)]
 struct StaticPaneKey {
+    has_label: bool,
     state_ptr: usize,
     generation: u64,
     viewport_offset: usize,
@@ -577,7 +579,8 @@ impl StaticFrameKey {
         self.surface == [surface_w, surface_h]
             && self.panes.len() == panes.len()
             && self.panes.iter().zip(panes).all(|(cached, pane)| {
-                cached.state_ptr == pane.state as *const TerminalState as usize
+                cached.has_label == pane.label.is_some()
+                    && cached.state_ptr == pane.state as *const TerminalState as usize
                     && cached.generation == pane.state.generation
                     && cached.viewport_offset == pane.state.viewport_offset
                     && cached.rows == pane.state.rows
@@ -613,6 +616,7 @@ impl StaticFrameKey {
             panes: panes
                 .iter()
                 .map(|pane| StaticPaneKey {
+                    has_label: pane.label.is_some(),
                     state_ptr: pane.state as *const TerminalState as usize,
                     generation: pane.state.generation,
                     viewport_offset: pane.state.viewport_offset,
@@ -1403,6 +1407,16 @@ impl Renderer {
             for pane in panes {
                 let ox = pane.x;
                 let oy = pane.y;
+                if pane.label.is_some() {
+                    push_rect(
+                        &mut self.bg_rects,
+                        ox,
+                        oy - ch,
+                        pane.width,
+                        ch,
+                        rgb_f(0x22, 0x22, 0x22),
+                    );
+                }
                 let vis_rows = ((pane.height / ch) as usize).min(pane.state.rows);
                 let vis_cols = ((pane.width / cw) as usize).min(pane.state.cols);
 
@@ -1551,6 +1565,22 @@ impl Renderer {
             let oy = pane.y;
             let vis_rows = ((pane.height / ch) as usize).min(pane.state.rows);
             let vis_cols = ((pane.width / cw) as usize).min(pane.state.cols);
+            if let Some(label) = pane.label {
+                let mut col = 0;
+                for c in label.chars().filter(|c| !c.is_control()) {
+                    let width = unicode_width::UnicodeWidthChar::width(c).unwrap_or(1);
+                    if col + width > vis_cols {
+                        break;
+                    }
+                    self.emit_dynamic_char(
+                        c,
+                        ox + col as f32 * cw,
+                        oy - ch,
+                        rgb_f(0xc8, 0xc8, 0xc8),
+                    );
+                    col += width;
+                }
+            }
 
             if !pane.state.is_scrolled_back()
                 && let Some(g) = pane.ghost
@@ -1737,6 +1767,7 @@ mod tests {
     fn static_frame_key_ignores_cursor_blink_and_ghost_text() {
         let term = make_term(10, 2);
         let first = PaneView {
+            label: None,
             x: 0.0,
             y: 0.0,
             width: 100.0,
@@ -1749,6 +1780,7 @@ mod tests {
         };
         let first_key = StaticFrameKey::new(100, 40, &[first], &[]);
         let second = PaneView {
+            label: None,
             x: 0.0,
             y: 0.0,
             width: 100.0,
@@ -1767,6 +1799,7 @@ mod tests {
         let mut term = make_term(10, 2);
         let before = {
             let pane = PaneView {
+                label: None,
                 x: 0.0,
                 y: 0.0,
                 width: 100.0,
@@ -1781,6 +1814,7 @@ mod tests {
         };
         term.process(b"x");
         let pane = PaneView {
+            label: None,
             x: 0.0,
             y: 0.0,
             width: 100.0,

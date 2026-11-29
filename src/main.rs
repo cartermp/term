@@ -1,7 +1,7 @@
 #[cfg(target_os = "macos")]
 mod platform;
 use term::{
-    clipboard, command_suggest, completion, config, input, preferences, renderer, session,
+    clipboard, command_suggest, completion, config, input, preferences, renderer, search, session,
     terminal, updater,
 };
 
@@ -169,6 +169,9 @@ struct Pane {
     shell_pid: Option<u32>,
     tmux_session: Option<String>,
     clipboard_access: clipboard::Access,
+    label: Option<String>,
+    activity: bool,
+    search: search::Search,
     pty_output: Arc<PtyOutput>,
     pty_scratch: Vec<u8>,
     ghost_text: Option<String>,
@@ -211,6 +214,9 @@ impl Pane {
     }
 
     fn title(&self) -> &str {
+        if let Some(label) = &self.label {
+            return label;
+        }
         let t = self.terminal.state.title.as_str();
         if t.is_empty() || t == "term" {
             let cwd = self.terminal.state.current_dir.as_str();
@@ -704,6 +710,7 @@ struct TerminalWindow {
     cursor_pos: (f64, f64),
     pressed_mouse: Option<u32>,
     ime_preedit: String,
+    prompt: Option<Prompt>,
 
     // Selection drag state (mirrors old App fields, now per-window)
     sel_anchor: Option<(i64, usize)>,
@@ -719,8 +726,21 @@ struct TerminalWindow {
     content_top_inset: f32,
 }
 
+enum Prompt {
+    Find(String),
+    Rename(String),
+}
+
 impl TerminalWindow {
     fn pane_rects(&self) -> Vec<(f32, f32, f32, f32)> {
+        let header = self.renderer.cell_height as f32;
+        self.pane_frames()
+            .into_iter()
+            .map(|(x, y, w, h)| (x, y + header, w, (h - header).max(1.)))
+            .collect()
+    }
+
+    fn pane_frames(&self) -> Vec<(f32, f32, f32, f32)> {
         let sz = self.window.inner_size();
         let w = sz.width as f32;
         let top = self.content_top_inset.min(sz.height as f32);
@@ -771,6 +791,7 @@ impl TerminalWindow {
 
     fn set_active_pane(&mut self, index: usize) {
         let index = index.min(self.panes.len().saturating_sub(1));
+        self.panes[index].activity = false;
         if index == self.active_pane {
             return;
         }
@@ -803,7 +824,15 @@ impl TerminalWindow {
     }
 
     fn sync_title(&self) {
-        let title = self.active().title();
+        let title = format!(
+            "{}{}",
+            if self.panes.iter().any(|p| p.activity) {
+                "• "
+            } else {
+                ""
+            },
+            self.active().title()
+        );
         #[cfg(target_os = "macos")]
         if let Some(ns_view) = ns_view_ptr(&self.window) {
             let (idx, count) = platform::tab_index_and_count(ns_view);
@@ -816,7 +845,7 @@ impl TerminalWindow {
             platform::set_tab_title(ns_view, &labeled);
             return;
         }
-        self.window.set_title(title);
+        self.window.set_title(&title);
     }
 
     fn accept_ghost(&mut self) {
@@ -860,7 +889,9 @@ impl TerminalWindow {
     }
 
     fn pane_at_pixel(&self, mx: f64, my: f64) -> Option<usize> {
-        self.pixel_to_pane_cell(mx, my).map(|(i, _, _)| i)
+        self.pane_frames().iter().position(|&(x, y, w, h)| {
+            mx >= x as f64 && mx < (x + w) as f64 && my >= y as f64 && my < (y + h) as f64
+        })
     }
 
     /// Convert pixel to grid-relative (pane_idx, grid_row, col).
@@ -905,6 +936,14 @@ impl TerminalWindow {
     }
 
     fn do_paste(&mut self) {
+        if self.prompt.is_some() {
+            #[cfg(target_os = "macos")]
+            let text = platform::clipboard_text().unwrap_or_default();
+            #[cfg(not(target_os = "macos"))]
+            let text = paste_from_clipboard();
+            self.change_prompt_text(Some(&text), false);
+            return;
+        }
         #[cfg(target_os = "macos")]
         {
             if let Some(png) = platform::clipboard_png() {
@@ -1009,6 +1048,42 @@ impl TerminalWindow {
             result
         };
 
+        let labels: Vec<String> = self
+            .panes
+            .iter()
+            .enumerate()
+            .map(|(i, pane)| {
+                if i == self.active_pane
+                    && let Some(prompt) = &self.prompt
+                {
+                    return match prompt {
+                        Prompt::Find(text) => format!(
+                            "Find: {text} | {}/{}",
+                            if pane.search.matches.is_empty() {
+                                0
+                            } else {
+                                pane.search.index + 1
+                            },
+                            pane.search.matches.len()
+                        ),
+                        Prompt::Rename(text) => {
+                            format!("Name: {text} | Enter to save, Esc to cancel")
+                        }
+                    };
+                }
+                format!(
+                    "{}{}{}{}",
+                    if i == self.active_pane { "› " } else { "  " },
+                    if pane.activity { "• " } else { "" },
+                    pane.title(),
+                    if pane.terminal.state.is_scrolled_back() {
+                        "  [history · click here for live]"
+                    } else {
+                        ""
+                    }
+                )
+            })
+            .collect();
         // Build PaneView slice
         let mut pane_views: Vec<PaneView<'_>> = Vec::new();
         for (i, pane) in self.panes.iter().enumerate() {
@@ -1033,6 +1108,7 @@ impl TerminalWindow {
                 },
                 selection: sel,
                 url_underlines: &url_ulines[i],
+                label: Some(&labels[i]),
             });
         }
 
@@ -1066,6 +1142,8 @@ impl TerminalWindow {
     }
 
     fn on_resize(&mut self, width: u32, height: u32) {
+        self.selecting = false;
+        self.sel_anchor = None;
         self.surface_config.width = width.max(1);
         self.surface_config.height = height.max(1);
         self.surface
@@ -1075,6 +1153,7 @@ impl TerminalWindow {
         let cw = self.renderer.cell_width;
         let ch = self.renderer.cell_height;
         for (i, pane) in self.panes.iter_mut().enumerate() {
+            pane.selection = None;
             let (_, _, pw, ph) = if i < rects.len() {
                 rects[i]
             } else {
@@ -1090,6 +1169,53 @@ impl TerminalWindow {
                 pixel_height: height as u16,
             });
         }
+    }
+
+    fn refresh_search(&mut self, advance: Option<bool>) {
+        let pane = self.active_mut();
+        pane.search.refresh(&pane.terminal.state);
+        if let Some(reverse) = advance {
+            pane.search.next(reverse);
+        }
+        if let Some(found) = pane.search.current() {
+            pane.terminal.state.viewport_offset = (-found.start.0).max(0) as usize;
+            pane.terminal.state.viewport_offset = pane
+                .terminal
+                .state
+                .viewport_offset
+                .min(pane.terminal.state.scrollback.len());
+            pane.selection = Some(Selection {
+                start: found.start,
+                end: found.end,
+            });
+        } else {
+            pane.selection = None;
+        }
+        self.window.request_redraw();
+    }
+
+    fn change_prompt_text(&mut self, text: Option<&str>, backspace: bool) {
+        let query = match self.prompt.as_mut() {
+            Some(Prompt::Find(value)) | Some(Prompt::Rename(value)) => {
+                if backspace {
+                    value.pop();
+                }
+                if let Some(text) = text {
+                    value.extend(
+                        text.chars()
+                            .filter(|c| !c.is_control())
+                            .take(256usize.saturating_sub(value.chars().count())),
+                    );
+                }
+                value.clone()
+            }
+            None => return,
+        };
+        if matches!(self.prompt, Some(Prompt::Find(_))) {
+            self.active_mut().search.query = query;
+            self.refresh_search(None);
+        }
+        self.window.request_redraw();
     }
 
     /// Returns true if the key event was consumed at the window level (tab navigation etc.)
@@ -1108,6 +1234,33 @@ impl TerminalWindow {
         let alt = self.modifiers.alt_key();
         let sup = self.modifiers.super_key();
         let shift = self.modifiers.shift_key();
+        if self.prompt.is_some() && !sup {
+            match &event.logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    if matches!(self.prompt.take(), Some(Prompt::Find(_))) {
+                        self.active_mut().search = search::Search::default();
+                        self.active_mut().selection = None;
+                    }
+                }
+                Key::Named(NamedKey::Enter) => {
+                    if let Some(Prompt::Rename(text)) = self.prompt.take() {
+                        let text = text.trim().chars().take(80).collect::<String>();
+                        self.active_mut().label = (!text.is_empty()).then_some(text);
+                        self.sync_title();
+                        return KeyAction::SaveSession;
+                    }
+                }
+                Key::Named(NamedKey::Backspace) => self.change_prompt_text(None, true),
+                _ if !ctrl && !alt => {
+                    if let Some(text) = &event.text {
+                        self.change_prompt_text(Some(text.as_str()), false);
+                    }
+                }
+                _ => {}
+            }
+            return KeyAction::None;
+        }
+
         if ctrl
             && !sup
             && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("v"))
@@ -1183,7 +1336,14 @@ impl TerminalWindow {
                     self.pty_write(b"\x15");
                     return KeyAction::None;
                 }
-                Key::Character(c) => match c.as_str() {
+                Key::Character(c) => match c.to_ascii_lowercase().as_str() {
+                    "f" => return KeyAction::Find,
+                    "g" => return KeyAction::FindNext(shift),
+                    "r" if shift => return KeyAction::RenamePane,
+                    "l" if shift => {
+                        self.active_mut().terminal.state.snap_to_bottom();
+                        return KeyAction::None;
+                    }
                     "+" | "=" => return KeyAction::Zoom(1),
                     "-" => return KeyAction::Zoom(-1),
                     "0" => return KeyAction::ResetZoom,
@@ -1371,6 +1531,10 @@ enum KeyAction {
     SplitHorizontal,
     Zoom(i8),
     ResetZoom,
+    Find,
+    FindNext(bool),
+    RenamePane,
+    SaveSession,
 }
 
 // ── App ───────────────────────────────────────────────────────────────────────
@@ -1477,6 +1641,7 @@ impl App {
                         cwd: p.terminal.state.current_dir.clone(),
                         title: p.title().to_string(),
                         tmux_session: p.tmux_session.clone(),
+                        label: p.label.clone(),
                     })
                     .collect(),
             });
@@ -1754,6 +1919,9 @@ impl App {
             shell_pid,
             tmux_session,
             clipboard_access: clipboard::Access::default(),
+            label: None,
+            activity: false,
+            search: search::Search::default(),
             pty_output,
             pty_scratch: Vec::new(),
             ghost_text: None,
@@ -1856,7 +2024,9 @@ impl App {
         let (cols, rows) = {
             let cw = renderer.cell_width;
             let ch = renderer.cell_height;
-            let content_height = (size.height as f32 - content_top_inset).max(1.0) as usize;
+            let content_height =
+                (size.height as f32 - content_top_inset - renderer.cell_height as f32).max(1.0)
+                    as usize;
             (
                 (size.width as usize / cw).max(1),
                 (content_height / ch).max(1),
@@ -1890,6 +2060,7 @@ impl App {
             cursor_pos: (-1., -1.),
             pressed_mouse: None,
             ime_preedit: String::new(),
+            prompt: None,
             sel_anchor: None,
             selecting: false,
             sel_scroll: 0,
@@ -2016,6 +2187,7 @@ impl App {
         if let Some(tw) = self.windows.get_mut(&window_id) {
             for (pane, saved_pane) in tw.panes.iter_mut().zip(&saved.panes) {
                 pane.terminal.state.title = saved_pane.title.clone();
+                pane.label = saved_pane.label.clone();
             }
             tw.active_pane = saved.active_pane.min(tw.panes.len().saturating_sub(1));
             tw.sync_title();
@@ -2262,7 +2434,9 @@ impl ApplicationHandler<AppEvent> for App {
         let (cols, rows) = {
             let cw = renderer.cell_width;
             let ch = renderer.cell_height;
-            let content_height = (size.height as f32 - content_top_inset).max(1.0) as usize;
+            let content_height =
+                (size.height as f32 - content_top_inset - renderer.cell_height as f32).max(1.0)
+                    as usize;
             (
                 (size.width as usize / cw).max(1),
                 (content_height / ch).max(1),
@@ -2302,6 +2476,7 @@ impl ApplicationHandler<AppEvent> for App {
             cursor_pos: (-1., -1.),
             pressed_mouse: None,
             ime_preedit: String::new(),
+            prompt: None,
             sel_anchor: None,
             selecting: false,
             sel_scroll: 0,
@@ -2386,7 +2561,12 @@ impl ApplicationHandler<AppEvent> for App {
             WindowEvent::Focused(focused) => {
                 if focused {
                     self.focused_window = Some(window_id);
+                    if let Some(tw) = self.windows.get_mut(&window_id) {
+                        tw.active_mut().activity = false;
+                    }
                     self.sync_all_titles();
+                } else if self.focused_window == Some(window_id) {
+                    self.focused_window = None;
                 }
                 // Send focus-in / focus-out to the active pane if ?1004h is on.
                 if let Some(tw) = self.windows.get_mut(&window_id) {
@@ -2440,7 +2620,11 @@ impl ApplicationHandler<AppEvent> for App {
                     match event {
                         winit::event::Ime::Commit(text) => {
                             tw.ime_preedit.clear();
-                            tw.pty_write(text.as_bytes());
+                            if tw.prompt.is_some() {
+                                tw.change_prompt_text(Some(&text), false);
+                            } else {
+                                tw.pty_write(text.as_bytes());
+                            }
                         }
                         winit::event::Ime::Preedit(text, _) => tw.ime_preedit = text,
                         winit::event::Ime::Disabled => tw.ime_preedit.clear(),
@@ -2461,6 +2645,26 @@ impl ApplicationHandler<AppEvent> for App {
 
                 match action {
                     KeyAction::None => {}
+                    KeyAction::SaveSession => self.save_session_now(),
+                    KeyAction::Find => {
+                        if let Some(tw) = self.windows.get_mut(&window_id) {
+                            tw.prompt = Some(Prompt::Find(tw.active().search.query.clone()));
+                            tw.refresh_search(None);
+                        }
+                    }
+                    KeyAction::FindNext(reverse) => {
+                        if let Some(tw) = self.windows.get_mut(&window_id) {
+                            tw.refresh_search(Some(reverse));
+                        }
+                    }
+                    KeyAction::RenamePane => {
+                        if let Some(tw) = self.windows.get_mut(&window_id) {
+                            tw.prompt = Some(Prompt::Rename(
+                                tw.active().label.clone().unwrap_or_default(),
+                            ));
+                            tw.window.request_redraw();
+                        }
+                    }
                     KeyAction::Zoom(delta) => {
                         self.set_font_size(self.preferences.font_size + delta as f32)
                     }
@@ -2611,6 +2815,14 @@ impl ApplicationHandler<AppEvent> for App {
                 if let Some(tw) = self.windows.get_mut(&window_id) {
                     let (mx, my) = tw.cursor_pos;
                     let sup = tw.modifiers.super_key();
+                    if tw.pixel_to_pane_cell(mx, my).is_none()
+                        && let Some(pi) = tw.pane_at_pixel(mx, my)
+                    {
+                        tw.set_active_pane(pi);
+                        tw.active_mut().terminal.state.snap_to_bottom();
+                        tw.window.request_redraw();
+                        return;
+                    }
 
                     // Cmd+click: open URL or OSC 8 link
                     let opened = if sup {
@@ -2902,6 +3114,8 @@ impl ApplicationHandler<AppEvent> for App {
                     Some(w) => w,
                     None => return,
                 };
+                let is_focused = self.focused_window == Some(window_id);
+                let active_pane_id = tw.active().id;
                 let mut input_changed = false;
                 let mut title_changed = false;
                 if let Some(pane) = tw.panes.iter_mut().find(|p| p.id == pane_id) {
@@ -2912,8 +3126,33 @@ impl ApplicationHandler<AppEvent> for App {
                     if !pane.terminal.state.is_scrolled_back() {
                         pane.terminal.state.snap_to_bottom();
                     }
+                    let scrolled_before = pane.terminal.state.lines_scrolled;
                     let sync_before = pane.terminal.state.sync_output;
                     pane.terminal.process(&pane.pty_scratch);
+                    let scrolled = pane
+                        .terminal
+                        .state
+                        .lines_scrolled
+                        .wrapping_sub(scrolled_before);
+                    if scrolled > 0 {
+                        if scrolled > 10_000 {
+                            pane.selection = None;
+                        } else if let Some(selection) = &mut pane.selection {
+                            selection.start.0 -= scrolled as i64;
+                            selection.end.0 -= scrolled as i64;
+                            if selection.start.0 < -(pane.terminal.state.scrollback.len() as i64) {
+                                pane.selection = None;
+                            }
+                        }
+                        if active_pane_id == pane_id
+                            && let Some(anchor) = &mut tw.sel_anchor
+                        {
+                            anchor.0 -= scrolled.min(10_001) as i64;
+                        }
+                    }
+                    if !is_focused || active_pane_id != pane_id {
+                        pane.activity = true;
+                    }
                     let sync_after = pane.terminal.state.sync_output;
                     // If ?2026l just cleared sync mode, force a redraw now.
                     if sync_before && !sync_after {
@@ -2945,6 +3184,9 @@ impl ApplicationHandler<AppEvent> for App {
                     if title_changed {
                         tw.sync_title();
                     }
+                }
+                if !is_focused || active_pane_id != pane_id {
+                    tw.sync_title();
                 }
                 tw.reset_blink();
                 // Only redraw immediately if synchronized-output mode is off.

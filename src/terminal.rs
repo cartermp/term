@@ -117,6 +117,7 @@ pub struct TerminalState {
     /// Incremented on every `Terminal::process()` call so callers can detect
     /// when content has changed and invalidate derived caches (e.g. URL spans).
     pub generation: u64,
+    pub lines_scrolled: u64,
     pub cols: usize,
     pub rows: usize,
     pub cursor_row: usize,
@@ -212,6 +213,7 @@ impl TerminalState {
             scrollback_wrapped: VecDeque::new(),
             viewport_offset: 0,
             generation: 0,
+            lines_scrolled: 0,
             cols,
             rows,
             cursor_row: 0,
@@ -308,6 +310,9 @@ impl TerminalState {
 
     /// Adjust the viewport. Positive = scroll toward older content; negative = toward live.
     pub fn scroll_viewport(&mut self, delta: i32) {
+        if self.alt_screen {
+            return;
+        }
         if delta > 0 {
             self.viewport_offset =
                 (self.viewport_offset + delta as usize).min(self.scrollback.len());
@@ -642,6 +647,7 @@ impl TerminalState {
         // screen. Clone just the rows that are actually leaving the viewport,
         // then rotate the region once even for large CSI S counts.
         if top == 0 && bottom + 1 == self.grid.len() && !self.alt_screen {
+            self.lines_scrolled = self.lines_scrolled.wrapping_add(count as u64);
             for (idx, row) in self.grid[top..top + count].iter().enumerate() {
                 // Trim trailing default cells before storing to slash memory use on
                 // wide terminals with short lines. `visual_cell` already returns
@@ -1622,6 +1628,7 @@ impl Terminal {
     }
 
     pub fn process_at(&mut self, bytes: &[u8], now: Instant) {
+        let generation = self.state.generation;
         self.expire_sync(now);
         for &b in bytes {
             let was_sync = self.state.sync_output;
@@ -1634,7 +1641,7 @@ impl Terminal {
                 self.sync_deadline = None;
             }
         }
-        self.state.generation = self.state.generation.wrapping_add(1);
+        self.state.generation = generation.wrapping_add(1);
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
@@ -1670,6 +1677,18 @@ impl Terminal {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn reset_keeps_generation_monotonic_and_alt_screen_cannot_show_normal_history() {
+        let mut term = Terminal::new(10, 2);
+        term.process(b"one\r\ntwo\r\nthree");
+        term.process(b"\x1b[?1049h");
+        term.state.scroll_viewport(10);
+        assert_eq!(term.state.viewport_offset, 0);
+        let generation = term.state.generation;
+        term.process(b"\x1bc");
+        assert_eq!(term.state.generation, generation + 1);
+    }
 
     #[test]
     fn keyboard_negotiation_push_pop_query_and_reset() {

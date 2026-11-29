@@ -8,6 +8,7 @@ pub mod fonts;
 pub mod input;
 pub mod preferences;
 pub mod renderer;
+pub mod search;
 pub mod session;
 pub mod terminal;
 pub mod updater;
