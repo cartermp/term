@@ -1,11 +1,5 @@
-mod command_suggest;
-mod completion;
-mod config;
 mod platform;
-mod renderer;
-mod session;
-mod terminal;
-mod updater;
+use term::{command_suggest, completion, config, renderer, session, terminal, updater};
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
