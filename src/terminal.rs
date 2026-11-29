@@ -129,6 +129,7 @@ pub struct TerminalState {
     pub pending_responses: Vec<Vec<u8>>,
     /// Current shell input buffer (sent via OSC 9001 by the ZLE hook).
     pub input_buffer: String,
+    pub command_running: bool,
     /// Cursor offset within `input_buffer` (0 = start).
     pub input_cursor: usize,
     /// Current working directory (sent via OSC 7 on each chpwd).
@@ -224,6 +225,7 @@ impl TerminalState {
             title: String::from("term"),
             pending_responses: Vec::new(),
             input_buffer: String::new(),
+            command_running: false,
             input_cursor: 0,
             current_dir: std::env::var("HOME").unwrap_or_default(),
             ui_input_changed: false,
@@ -1470,6 +1472,11 @@ impl Perform for TerminalState {
             return;
         }
         match params[0] {
+            b"133" => match params.get(1).copied() {
+                Some(b"C") => self.command_running = true,
+                Some(b"D") => self.command_running = false,
+                _ => {}
+            },
             b"0" | b"2" => {
                 if params.len() >= 2
                     && let Ok(s) = std::str::from_utf8(params[1])
@@ -1677,6 +1684,15 @@ impl Terminal {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn shell_markers_track_builtins_that_do_not_change_process_groups() {
+        let mut term = Terminal::new(20, 3);
+        term.process(b"\x1b]133;C\x07");
+        assert!(term.state.command_running);
+        term.process(b"\x1b]133;D;0\x07");
+        assert!(!term.state.command_running);
+    }
 
     #[test]
     fn reset_keeps_generation_monotonic_and_alt_screen_cannot_show_normal_history() {
