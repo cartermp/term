@@ -82,8 +82,8 @@ Two wgpu pipelines, both using instanced drawing:
 
 **Glyph pipeline** (`GlyphInst { pos, sz, uv_pos, uv_sz, fg }`)
 - Glyph bitmaps are rasterized by fontdue and packed into a 1024×1024 R8 atlas texture.
-- Cache key is `char` only (bold shares the same entry).
-- Atlas evicts and restarts when full (rare; terminals use a small glyph set).
+- Atlas keys include font identity and glyph ID; bold/italic have distinct bundled faces.
+- Four stable atlas pages preserve cached UVs. System fallback is lazy; missing/full-atlas glyphs use a reserved visible replacement.
 
 Block/Braille characters (U+2580–U+259F and U+2800–U+28FF) are rendered as fill rects, not atlas lookups.
 
@@ -101,9 +101,14 @@ Implement in `TerminalState`'s `Perform` methods in `src/terminal.rs`:
 
 To send a response back to the PTY (e.g. cursor position report, OSC 52 reply), push to `self.pending_responses`; `main.rs` drains and writes them after each `process()` call.
 
-## Tabs
+## Tabs and panes
 
-`App` owns `Vec<Tab>` and `active_tab: usize`. Each `Tab` has its own PTY reader thread. Opening a tab spawns a new zsh process with the same `setup_shell_env` call. Closing a tab drops the PTY writer (sending EOF to zsh) and removes the entry from the vec.
+Native macOS tabs are windows in `App.windows: HashMap<WindowId, TerminalWindow>`.
+Each window owns one or two `Pane` instances and an optional split direction.
+Each pane owns its terminal, bounded PTY output/input queues, child process,
+selection, search state, label and optional tmux session name. Removing a pane
+must resize the remaining terminal **and** PTY. Native tab labels reflect pane
+names and unread activity; session saves retain layout, CWD, labels and tmux IDs.
 
 ## Scrollback
 

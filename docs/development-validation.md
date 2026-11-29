@@ -15,7 +15,8 @@ npm run --prefix tools/terminal-reference check
 ```
 
 The reference check replays the same JSONL traces through term and pinned
-xterm.js, then compares screen cells and cursor coordinates at checkpoints.
+xterm.js, then compares visible text and cursor coordinates at checkpoints. Style/mode
+semantics and synchronized presentation have separate unit/native checks.
 Fixtures in `tests/traces` are synthetic protocol regressions, including the
 three reported right-margin failures and an agent-like redraw. They are **not**
 captures of Claude Code or Copilot. Chunking/property tests exercise parser
