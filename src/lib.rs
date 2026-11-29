@@ -7,6 +7,7 @@ pub mod config;
 pub mod fonts;
 pub mod input;
 pub mod preferences;
+pub mod pty_input;
 pub mod renderer;
 pub mod search;
 pub mod session;

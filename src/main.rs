@@ -1,12 +1,12 @@
 #[cfg(target_os = "macos")]
 mod platform;
 use term::{
-    clipboard, command_suggest, completion, config, input, preferences, renderer, search, session,
-    terminal, updater,
+    clipboard, command_suggest, completion, config, input, preferences, pty_input, renderer,
+    search, session, terminal, updater,
 };
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -164,7 +164,8 @@ struct Pane {
     id: u64,
     terminal: Terminal,
     pty_master: Box<dyn MasterPty>,
-    pty_writer: Box<dyn Write + Send>,
+    pty_writer: pty_input::Input,
+    input_error: Option<String>,
     child_killer: Box<dyn ChildKiller + Send + Sync>,
     shell_pid: Option<u32>,
     tmux_session: Option<String>,
@@ -189,7 +190,11 @@ struct Pane {
 impl Pane {
     fn is_busy(&self) -> bool {
         self.tmux_session.is_none()
-            && session::foreground_is_busy(self.shell_pid, self.pty_master.process_group_leader())
+            && (self.terminal.state.command_running
+                || session::foreground_is_busy(
+                    self.shell_pid,
+                    self.pty_master.process_group_leader(),
+                ))
     }
     /// Return URL spans for the current view, using the cached result when
     /// the terminal generation and viewport dimensions haven't changed.
@@ -209,8 +214,11 @@ impl Pane {
         )
     }
     fn write(&mut self, data: &[u8]) {
-        let _ = self.pty_writer.write_all(data);
-        let _ = self.pty_writer.flush();
+        self.input_error = self
+            .pty_writer
+            .send(data)
+            .err()
+            .map(|error| error.to_string());
     }
 
     fn title(&self) -> &str {
@@ -237,6 +245,7 @@ impl Pane {
 impl Drop for Pane {
     fn drop(&mut self) {
         self.pty_output.close();
+        self.pty_writer.close();
         #[cfg(unix)]
         if let Some(process_group) = self.pty_master.process_group_leader() {
             // The foreground job may be in a different process group from the
@@ -1053,6 +1062,9 @@ impl TerminalWindow {
             .iter()
             .enumerate()
             .map(|(i, pane)| {
+                if let Some(error) = &pane.input_error {
+                    return format!("Input not sent: {error}");
+                }
                 if i == self.active_pane
                     && let Some(prompt) = &self.prompt
                 {
@@ -1659,12 +1671,14 @@ impl App {
 
     /// Persist `snapshot()` to disk. Failures are logged and otherwise
     /// ignored — losing a session save shouldn't take the app down.
-    fn save_session_now(&mut self) {
+    fn save_session_now(&mut self) -> bool {
         let snap = self.snapshot();
         if let Err(e) = session::save(&snap) {
             eprintln!("term: failed to save session: {e}");
+            return false;
         }
         self.last_session_save = Instant::now();
+        true
     }
 
     /// Return a shared renderer for `scale_factor`, building one if this is
@@ -1914,7 +1928,8 @@ impl App {
             id: pane_id,
             terminal: Terminal::new(cols, rows),
             pty_master: pair.master,
-            pty_writer: writer,
+            pty_writer: pty_input::Input::spawn(writer),
+            input_error: None,
             child_killer,
             shell_pid,
             tmux_session,
@@ -2645,7 +2660,9 @@ impl ApplicationHandler<AppEvent> for App {
 
                 match action {
                     KeyAction::None => {}
-                    KeyAction::SaveSession => self.save_session_now(),
+                    KeyAction::SaveSession => {
+                        self.save_session_now();
+                    }
                     KeyAction::Find => {
                         if let Some(tw) = self.windows.get_mut(&window_id) {
                             tw.prompt = Some(Prompt::Find(tw.active().search.query.clone()));
@@ -3019,8 +3036,12 @@ impl ApplicationHandler<AppEvent> for App {
         } else if self.pending_update.as_ref().is_some_and(|job| job.ready())
             && self.busy_count() == 0
         {
-            self.save_session_now();
+            let saved = self.save_session_now();
             if let Some(job) = self.pending_update.take() {
+                if !saved {
+                    let _ = job.cancel();
+                    return;
+                }
                 match job.authorize_install() {
                     Ok(()) => {
                         event_loop.exit();
@@ -3168,12 +3189,8 @@ impl ApplicationHandler<AppEvent> for App {
                         clipboard_payload.as_deref().unwrap_or(""),
                     );
                     (input_changed, title_changed) = pane.terminal.state.take_ui_changes();
-                    let has_responses = !responses.is_empty();
-                    for r in responses {
-                        let _ = pane.pty_writer.write_all(&r);
-                    }
-                    if has_responses {
-                        let _ = pane.pty_writer.flush();
+                    for response in responses {
+                        pane.write(&response);
                     }
                 }
                 // Shell metadata changes are sparse compared with PTY output.
@@ -3524,6 +3541,8 @@ fn build_shell_bootstrap_files(home: &str, tools: &ShellTools) -> ShellBootstrap
     let zle_hooks = r#"
 _term_buf_report() { printf '\033]9001;%s\034%d\033\\' "$BUFFER" "$CURSOR"; }
 _term_preexec_clear() { printf '\033]9001;\034\033\\'; }
+_term_command_start() { printf '\033]133;C\033\\'; }
+_term_command_end() { printf '\033]133;D;%d\033\\' "$?"; }
 _term_chpwd() { printf '\033]7;file://%s%s\033\\' "$HOST" "$PWD"; }
 # Dynamic tab titles: CWD at prompt, command name while running
 _term_title_precmd() {
@@ -3537,8 +3556,8 @@ _term_title_preexec() {
 if autoload -Uz add-zle-hook-widget 2>/dev/null && (( ${+functions[add-zle-hook-widget]} )); then
     add-zle-hook-widget zle-line-pre-redraw _term_buf_report
 fi
-preexec_functions+=( _term_preexec_clear _term_title_preexec )
-precmd_functions+=( _term_title_precmd )
+preexec_functions+=( _term_preexec_clear _term_command_start _term_title_preexec )
+precmd_functions+=( _term_command_end _term_title_precmd )
 chpwd_functions+=( _term_chpwd )
 _term_chpwd
 _term_title_precmd
@@ -4648,11 +4667,9 @@ mod tests {
                 .zshrc
                 .contains("add-zle-hook-widget zle-line-pre-redraw _term_buf_report")
         );
-        assert!(
-            files
-                .zshrc
-                .contains("preexec_functions+=( _term_preexec_clear _term_title_preexec )")
-        );
+        assert!(files.zshrc.contains(
+            "preexec_functions+=( _term_preexec_clear _term_command_start _term_title_preexec )"
+        ));
         assert!(files.zshrc.contains("autoload -Uz compinit && compinit -C"));
         assert!(files.zshrc.contains("PROMPT=\"%{"));
     }

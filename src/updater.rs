@@ -77,6 +77,9 @@ impl UpdateJob {
     pub fn authorize_install(&self) -> std::io::Result<()> {
         std::fs::write(&self.permit_path, b"install after graceful exit\n")
     }
+    pub fn cancel(&self) -> std::io::Result<()> {
+        std::fs::write(self.ready_path.with_extension("cancel"), b"cancel\n")
+    }
 }
 
 pub fn spawn_background_update(release: &ReleaseInfo) -> Result<UpdateJob, String> {
@@ -397,6 +400,7 @@ exec >>"$LOG_PATH" 2>&1
   # authorizes installation before exiting gracefully. Never kill a live app.
   /usr/bin/touch "$READY_PATH"
   while [ ! -f "$PERMIT_PATH" ]; do
+    if [ -f "$READY_PATH.cancel" ]; then exit 0; fi
     if ! /bin/kill -0 "$PID" 2>/dev/null; then
       echo "Term exited before installation was authorized; update cancelled."
       exit 0
