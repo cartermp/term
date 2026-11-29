@@ -478,7 +478,7 @@ impl TerminalState {
     ) {
         if logical.is_empty() {
             let row_idx = rows_out.len();
-            rows_out.push(vec![Cell::default(); cols]);
+            rows_out.push(Vec::new());
             wrapped_out.push(false);
             if cursor_offset.is_some() {
                 *cursor_out = Some((row_idx, 0, false));
@@ -502,8 +502,9 @@ impl TerminalState {
 
             let row_idx = rows_out.len();
             let more = end < logical.len();
+            // Keep history compact. Only rows selected for the live grid need
+            // to be padded to the new width after cursor placement is known.
             let mut row = logical[start..end].to_vec();
-            row.resize(cols, Cell::default());
             Self::normalize_row_cells(&mut row);
             rows_out.push(row);
             wrapped_out.push(more);
@@ -610,23 +611,30 @@ impl TerminalState {
             .min(physical_rows.len().saturating_sub(1));
         let grid_end = (grid_start + rows).min(physical_rows.len());
 
-        for (row, wrapped) in physical_rows[..grid_start]
-            .iter()
-            .cloned()
-            .zip(physical_wrapped[..grid_start].iter().copied())
+        self.grid = Vec::with_capacity(rows);
+        self.grid_wrapped = Vec::with_capacity(rows);
+        // Transfer ownership of each reflowed row instead of cloning all
+        // history cells a second time before dropping the originals.
+        for (index, (mut row, wrapped)) in
+            physical_rows.into_iter().zip(physical_wrapped).enumerate()
         {
-            let trim_to = Self::row_content_len(&row);
-            self.scrollback.push_back(row[..trim_to].to_vec());
-            self.scrollback_wrapped.push_back(wrapped);
+            if index < grid_start {
+                row.truncate(Self::row_content_len(&row));
+                row.shrink_to_fit();
+                self.scrollback.push_back(row);
+                self.scrollback_wrapped.push_back(wrapped);
+            } else if index < grid_end {
+                row.resize(cols, Cell::default());
+                self.grid.push(row);
+                self.grid_wrapped.push(wrapped);
+            }
         }
         while self.scrollback.len() > SCROLLBACK_MAX {
             self.scrollback.pop_front();
             self.scrollback_wrapped.pop_front();
         }
 
-        self.grid = physical_rows[grid_start..grid_end].to_vec();
-        self.grid_wrapped = physical_wrapped[grid_start..grid_end].to_vec();
-        self.grid.resize(rows, vec![Cell::default(); cols]);
+        self.grid.resize_with(rows, || vec![Cell::default(); cols]);
         self.grid_wrapped.resize(rows, false);
         self.cursor_row = cursor_abs_row.saturating_sub(grid_start).min(rows - 1);
         self.cursor_col = cursor_col.min(cols - 1);
@@ -1684,6 +1692,36 @@ impl Terminal {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn full_history_resize_preserves_logical_lines_and_styles() {
+        let mut term = Terminal::new(120, 40);
+        for index in 0..2000 {
+            term.process(format!("\x1b[32mline-{index:04}\x1b[0m text\r\n").as_bytes());
+        }
+        let text = |term: &Terminal| {
+            term.state
+                .scrollback
+                .iter()
+                .chain(&term.state.grid)
+                .map(|row| row_text(row))
+                .filter(|row| !row.is_empty())
+                .collect::<Vec<_>>()
+        };
+        let before = text(&term);
+        term.resize(80, 30);
+        term.resize(160, 50);
+        assert_eq!(text(&term), before);
+        for row in term
+            .state
+            .scrollback
+            .iter()
+            .chain(&term.state.grid)
+            .filter(|row| row.first().is_some_and(|cell| cell.c == 'l'))
+        {
+            assert_eq!(row[0].attrs.fg, ANSI_COLORS[2]);
+        }
+    }
 
     #[test]
     fn shell_markers_track_builtins_that_do_not_change_process_groups() {
