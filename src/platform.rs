@@ -4,6 +4,7 @@ use crate::config::{BackgroundAppearance, Color};
 use std::sync::OnceLock;
 
 static NEW_TAB_CB: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+static QUIT_CB: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 static SHOW_BACKGROUND_PANEL_CB: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 static CHECK_FOR_UPDATES_CB: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 static BACKGROUND_CHANGED_CB: OnceLock<Box<dyn Fn(BackgroundAppearance) + Send + Sync>> =
@@ -13,6 +14,20 @@ static BACKGROUND_CHANGED_CB: OnceLock<Box<dyn Fn(BackgroundAppearance) + Send +
 /// Must be called before `setup_add_tab_button`. Can only be set once.
 pub fn set_new_tab_callback(f: impl Fn() + Send + Sync + 'static) {
     let _ = NEW_TAB_CB.set(Box::new(f));
+}
+
+pub fn set_quit_callback(f: impl Fn() + Send + Sync + 'static) {
+    let _ = QUIT_CB.set(Box::new(f));
+}
+
+extern "C" fn quit_action(
+    _this: *mut objc2::runtime::AnyObject,
+    _cmd: objc2::runtime::Sel,
+    _sender: *mut objc2::runtime::AnyObject,
+) {
+    if let Some(cb) = QUIT_CB.get() {
+        cb();
+    }
 }
 
 pub fn set_show_background_panel_callback(f: impl Fn() + Send + Sync + 'static) {
@@ -76,6 +91,11 @@ fn action_target_class() -> Option<&'static objc2::runtime::AnyClass> {
         match ClassBuilder::new("TermActionTarget", superclass) {
             Some(mut builder) => {
                 unsafe {
+                    builder.add_method(
+                        sel!(requestQuit:),
+                        quit_action
+                            as extern "C" fn(*mut AnyObject, objc2::runtime::Sel, *mut AnyObject),
+                    );
                     builder.add_method(
                         sel!(newWindowForTab:),
                         new_tab_action
@@ -388,6 +408,31 @@ pub fn install_update_menu_item() {
 }
 
 #[cfg(target_os = "macos")]
+pub fn install_quit_handler() {
+    use objc2::{msg_send, runtime::AnyObject, sel};
+    unsafe {
+        let Some(menu) = main_menu().and_then(app_menu_submenu) else {
+            return;
+        };
+        let Some(target) = shared_action_target() else {
+            return;
+        };
+        let Some(q) = ns_string("q") else {
+            return;
+        };
+        let count: usize = msg_send![menu, numberOfItems];
+        for index in 0..count {
+            let item: *mut AnyObject = msg_send![menu, itemAtIndex: index];
+            let key: *mut AnyObject = msg_send![item, keyEquivalent];
+            if !key.is_null() && msg_send![key, isEqualToString: q] {
+                let _: () = msg_send![item, setTarget: target];
+                let _: () = msg_send![item, setAction: sel!(requestQuit:)];
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub fn install_background_menu_item() {
     use objc2::{class, msg_send, runtime::AnyObject, sel};
     unsafe {
@@ -513,6 +558,16 @@ pub fn set_update_menu_checking(checking: bool) {
 
 #[cfg(target_os = "macos")]
 fn run_alert(title: &str, message: &str, second_button: Option<&str>) -> Option<i64> {
+    run_alert_buttons(title, message, "OK", second_button)
+}
+
+#[cfg(target_os = "macos")]
+fn run_alert_buttons(
+    title: &str,
+    message: &str,
+    first_button: &str,
+    second_button: Option<&str>,
+) -> Option<i64> {
     use objc2::{class, msg_send, runtime::AnyObject};
     unsafe {
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
@@ -529,7 +584,7 @@ fn run_alert(title: &str, message: &str, second_button: Option<&str>) -> Option<
         let result = (|| {
             let title = ns_string(title)?;
             let message = ns_string(message)?;
-            let ok = ns_string("OK")?;
+            let ok = ns_string(first_button)?;
             let _: () = msg_send![alert, setMessageText: title];
             let _: () = msg_send![alert, setInformativeText: message];
             let _: *mut AnyObject = msg_send![alert, addButtonWithTitle: ok];
@@ -559,9 +614,21 @@ pub fn show_error_alert(title: &str, message: &str) {
 #[cfg(target_os = "macos")]
 pub fn confirm_update_install(current_version: &str, latest_version: &str) -> bool {
     let message = format!(
-        "A newer Term release is available.\n\nCurrent: {current_version}\nLatest: {latest_version}\n\nTerm will download the update in the background, then quit and relaunch when it is ready."
+        "A newer Term release is available.\n\nCurrent: {current_version}\nLatest: {latest_version}\n\nDownload now and restart after foreground commands finish. Layout and directories will be restored; ordinary shell processes will be replaced. Sessions started with --tmux will survive."
     );
     run_alert("Update Available", &message, Some("Later")) == Some(1000)
+}
+
+#[cfg(target_os = "macos")]
+pub fn confirm_busy_close(count: usize) -> bool {
+    run_alert_buttons(
+        "Close Running Sessions?",
+        &format!(
+            "{count} session(s) have a running command or unknown foreground state. Closing will terminate them."
+        ),
+        "Keep Open",
+        Some("Close Sessions"),
+    ) == Some(1001)
 }
 
 // ── Clipboard ──────────────────────────────────────────────────────────────────

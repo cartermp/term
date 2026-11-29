@@ -59,7 +59,27 @@ pub fn check_for_updates() -> Result<UpdateCheck, String> {
     }
 }
 
-pub fn spawn_background_update(release: &ReleaseInfo) -> Result<(), String> {
+#[derive(Debug)]
+pub struct UpdateJob {
+    pub ready_path: PathBuf,
+    pub permit_path: PathBuf,
+    pub failed_path: PathBuf,
+    pub log_path: PathBuf,
+}
+
+impl UpdateJob {
+    pub fn ready(&self) -> bool {
+        self.ready_path.is_file()
+    }
+    pub fn failed(&self) -> bool {
+        self.failed_path.is_file()
+    }
+    pub fn authorize_install(&self) -> std::io::Result<()> {
+        std::fs::write(&self.permit_path, b"install after graceful exit\n")
+    }
+}
+
+pub fn spawn_background_update(release: &ReleaseInfo) -> Result<UpdateJob, String> {
     let app_bundle = current_app_bundle()?;
     let work_dir = std::env::temp_dir().join(format!(
         "term-update-{}-{}",
@@ -74,6 +94,12 @@ pub fn spawn_background_update(release: &ReleaseInfo) -> Result<(), String> {
 
     let script_path = work_dir.join("install-update.sh");
     let log_path = work_dir.join("update.log");
+    let job = UpdateJob {
+        ready_path: work_dir.join("ready"),
+        permit_path: work_dir.join("permit"),
+        failed_path: work_dir.join("failed"),
+        log_path: log_path.clone(),
+    };
     std::fs::write(&script_path, build_update_script())
         .map_err(|e| format!("failed to write updater script: {e}"))?;
 
@@ -96,13 +122,16 @@ pub fn spawn_background_update(release: &ReleaseInfo) -> Result<(), String> {
         .arg(&release.zip_url)
         .arg(&release.zip_sha256)
         .arg(&log_path)
+        .arg(&job.ready_path)
+        .arg(&job.permit_path)
+        .arg(&job.failed_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("failed to launch updater helper: {e}"))?;
 
-    Ok(())
+    Ok(job)
 }
 
 fn compiled_version() -> String {
@@ -285,6 +314,9 @@ VERSION="$3"
 ZIP_URL="$4"
 EXPECTED_SHA256="$5"
 LOG_PATH="$6"
+READY_PATH="$7"
+PERMIT_PATH="$8"
+FAILED_PATH="$9"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 TMP="$(mktemp -d)"
 APP_PARENT="$(dirname "$APP_DST")"
@@ -313,6 +345,7 @@ finish() {
   trap - EXIT
   cleanup
   if [ "$STATUS" -ne 0 ]; then
+    /usr/bin/touch "$FAILED_PATH"
     report_failure
   fi
   exit "$STATUS"
@@ -360,17 +393,17 @@ exec >>"$LOG_PATH" 2>&1
   /usr/bin/ditto "$TMP/Term.app" "$STAGED_APP"
   /usr/bin/codesign --verify --deep --strict "$STAGED_APP"
 
-  if /bin/kill -0 "$PID" 2>/dev/null; then
-    /bin/kill "$PID" 2>/dev/null || true
-  fi
-  WAIT_COUNT=0
-  while /bin/kill -0 "$PID" 2>/dev/null && [ "$WAIT_COUNT" -lt 50 ]; do
+  # The host waits for foreground jobs to finish, saves a fresh layout and
+  # authorizes installation before exiting gracefully. Never kill a live app.
+  /usr/bin/touch "$READY_PATH"
+  while [ ! -f "$PERMIT_PATH" ]; do
+    if ! /bin/kill -0 "$PID" 2>/dev/null; then
+      echo "Term exited before installation was authorized; update cancelled."
+      exit 0
+    fi
     /bin/sleep 0.2
-    WAIT_COUNT=$((WAIT_COUNT + 1))
   done
-  if /bin/kill -0 "$PID" 2>/dev/null; then
-    /bin/kill -9 "$PID" 2>/dev/null || true
-  fi
+  while /bin/kill -0 "$PID" 2>/dev/null; do /bin/sleep 0.2; done
 
   /bin/mv "$APP_DST" "$BACKUP_APP"
   if ! /bin/mv "$STAGED_APP" "$APP_DST"; then
@@ -438,9 +471,31 @@ mod tests {
         let verify_pos = script.find("shasum -a 256").unwrap();
         let replace_pos = script.find("/bin/mv \"$APP_DST\"").unwrap();
         assert!(verify_pos < replace_pos);
+        let ready = script.find("/usr/bin/touch \"$READY_PATH\"").unwrap();
+        let permit = script.find("while [ ! -f \"$PERMIT_PATH\" ]").unwrap();
+        assert!(verify_pos < ready && ready < permit && permit < replace_pos);
+        assert!(!script.contains("/bin/kill -9"));
+        assert!(!script.contains("/bin/kill \"$PID\""));
         assert!(script.contains("codesign --verify --deep --strict"));
         assert!(script.contains("if [ \"$SUCCEEDED\" -eq 1 ]"));
         assert!(script.contains("/bin/mv \"$BACKUP_APP\" \"$APP_DST\""));
+    }
+
+    #[test]
+    fn update_requires_explicit_host_permission_after_readiness() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = UpdateJob {
+            ready_path: dir.path().join("ready"),
+            permit_path: dir.path().join("permit"),
+            failed_path: dir.path().join("failed"),
+            log_path: dir.path().join("log"),
+        };
+        assert!(!job.ready());
+        assert!(!job.permit_path.exists());
+        std::fs::write(&job.ready_path, b"").unwrap();
+        assert!(job.ready());
+        job.authorize_install().unwrap();
+        assert!(job.permit_path.is_file());
     }
 
     #[test]

@@ -28,6 +28,7 @@ enum AppEvent {
     PtyReady { pane_id: u64 },
     PtyExit { pane_id: u64 },
     NewTab,
+    QuitRequested,
     CheckForUpdates,
     UpdateCheckFinished(Result<UpdateCheck, String>),
     ShowBackgroundAppearancePanel,
@@ -164,6 +165,8 @@ struct Pane {
     pty_master: Box<dyn MasterPty>,
     pty_writer: Box<dyn Write + Send>,
     child_killer: Box<dyn ChildKiller + Send + Sync>,
+    shell_pid: Option<u32>,
+    tmux_session: Option<String>,
     pty_output: Arc<PtyOutput>,
     pty_scratch: Vec<u8>,
     ghost_text: Option<String>,
@@ -179,6 +182,10 @@ struct Pane {
 }
 
 impl Pane {
+    fn is_busy(&self) -> bool {
+        self.tmux_session.is_none()
+            && session::foreground_is_busy(self.shell_pid, self.pty_master.process_group_leader())
+    }
     /// Return URL spans for the current view, using the cached result when
     /// the terminal generation and viewport dimensions haven't changed.
     fn urls_cached(
@@ -1360,6 +1367,7 @@ struct App {
     background: BackgroundAppearance,
     preferences: preferences::Preferences,
     checking_for_updates: bool,
+    pending_update: Option<updater::UpdateJob>,
     /// Ghost-text completion engine, shared across every pane. Loaded once at
     /// startup — new commands in the current session won't be reflected until
     /// `term` is restarted (zsh only flushes history on shell exit anyway).
@@ -1384,7 +1392,10 @@ impl App {
         proxy: EventLoopProxy<AppEvent>,
         pending_restore: Option<session::SavedSession>,
     ) -> Self {
-        let preferences = preferences::Preferences::load();
+        let mut preferences = preferences::Preferences::load();
+        if std::env::args().any(|arg| arg == "--tmux") {
+            preferences.use_tmux = true;
+        }
         Self {
             wgpu: None,
             windows: HashMap::new(),
@@ -1395,6 +1406,7 @@ impl App {
             background: preferences.background(),
             preferences,
             checking_for_updates: false,
+            pending_update: None,
             engine: Arc::new(Engine::new()),
             renderer_shareds: HashMap::new(),
             pending_restore,
@@ -1446,6 +1458,7 @@ impl App {
                     .map(|p| session::SavedPane {
                         cwd: p.terminal.state.current_dir.clone(),
                         title: p.title().to_string(),
+                        tmux_session: p.tmux_session.clone(),
                     })
                     .collect(),
             });
@@ -1534,7 +1547,7 @@ impl App {
     }
 
     fn begin_update_check(&mut self) {
-        if self.checking_for_updates {
+        if self.checking_for_updates || self.pending_update.is_some() {
             return;
         }
         self.checking_for_updates = true;
@@ -1576,12 +1589,15 @@ impl App {
                 let latest = updater::display_version(&release.version);
                 if platform::confirm_update_install(&current, &latest) {
                     match updater::spawn_background_update(&release) {
-                        Ok(()) => platform::show_info_alert(
-                            "Updating Term",
-                            &format!(
-                                "Downloading {latest} now. Term will relaunch when the update is ready."
-                            ),
-                        ),
+                        Ok(job) => {
+                            self.pending_update = Some(job);
+                            platform::show_info_alert(
+                                "Updating Term",
+                                &format!(
+                                    "Downloading {latest} now. Term will save its layout and relaunch after foreground commands finish. Running tmux sessions will remain available."
+                                ),
+                            );
+                        }
                         Err(err) => platform::show_error_alert("Update Failed", &err),
                     }
                 }
@@ -1597,6 +1613,7 @@ impl App {
         cols: usize,
         rows: usize,
         cwd: Option<&str>,
+        saved_tmux: Option<&str>,
     ) -> Option<Pane> {
         let pane_id = self.alloc_pane_id();
 
@@ -1629,8 +1646,23 @@ impl App {
             }
         };
 
-        let mut cmd = CommandBuilder::new("zsh");
-        cmd.arg("-l");
+        let tmux_session = saved_tmux
+            .filter(|name| session::valid_tmux_session(name))
+            .map(str::to_owned)
+            .or_else(|| {
+                self.preferences.use_tmux.then(|| {
+                    format!(
+                        "term-{}-{pane_id}-{}",
+                        std::process::id(),
+                        session::now_ms()
+                    )
+                })
+            });
+        let mut cmd = CommandBuilder::new(if tmux_session.is_some() {
+            "tmux"
+        } else {
+            "zsh"
+        });
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         // Honour a saved CWD when present and the directory still exists.
@@ -1641,7 +1673,20 @@ impl App {
         {
             cmd.cwd(dir);
         }
-        setup_shell_env(&mut cmd);
+        let shell_env = setup_shell_env(&mut cmd);
+        if let Some(name) = &tmux_session {
+            cmd.args(["new-session", "-A", "-s", name]);
+            if let Some(dir) = cwd.filter(|dir| Path::new(dir).is_dir()) {
+                cmd.args(["-c", dir]);
+            }
+            for (key, value) in shell_env {
+                cmd.arg("-e");
+                cmd.arg(format!("{key}={value}"));
+            }
+            cmd.args(["zsh", "-l"]);
+        } else {
+            cmd.arg("-l");
+        }
 
         let mut child = match pair.slave.spawn_command(cmd) {
             Ok(child) => child,
@@ -1650,6 +1695,7 @@ impl App {
                 return None;
             }
         };
+        let shell_pid = child.process_id();
         let child_killer = child.clone_killer();
         drop(pair.slave);
 
@@ -1687,6 +1733,8 @@ impl App {
             pty_master: pair.master,
             pty_writer: writer,
             child_killer,
+            shell_pid,
+            tmux_session,
             pty_output,
             pty_scratch: Vec::new(),
             ghost_text: None,
@@ -1800,7 +1848,16 @@ impl App {
         let cwd = saved
             .and_then(|window| window.panes.first())
             .map(|pane| pane.cwd.as_str());
-        let first_pane = self.create_pane_in(window_id, &proxy, cols, rows, cwd)?;
+        let first_pane = self.create_pane_in(
+            window_id,
+            &proxy,
+            cols,
+            rows,
+            cwd,
+            saved
+                .and_then(|w| w.panes.first())
+                .and_then(|p| p.tmux_session.as_deref()),
+        )?;
 
         let tw = TerminalWindow {
             window,
@@ -1844,10 +1901,16 @@ impl App {
     }
 
     fn add_split(&mut self, window_id: WindowId, dir: SplitDir) {
-        let _ = self.add_split_in(window_id, dir, None);
+        let _ = self.add_split_in(window_id, dir, None, None);
     }
 
-    fn add_split_in(&mut self, window_id: WindowId, dir: SplitDir, cwd: Option<&str>) -> bool {
+    fn add_split_in(
+        &mut self,
+        window_id: WindowId,
+        dir: SplitDir,
+        cwd: Option<&str>,
+        saved_tmux: Option<&str>,
+    ) -> bool {
         let tw = match self.windows.get_mut(&window_id) {
             Some(w) => w,
             None => return false,
@@ -1883,7 +1946,7 @@ impl App {
         };
 
         let proxy = self.proxy.clone();
-        let new_pane = match self.create_pane_in(window_id, &proxy, cols, rows, cwd) {
+        let new_pane = match self.create_pane_in(window_id, &proxy, cols, rows, cwd, saved_tmux) {
             Some(p) => p,
             None => return false,
         };
@@ -1920,7 +1983,12 @@ impl App {
                     session::SavedSplit::Vertical => SplitDir::Vertical,
                     session::SavedSplit::Horizontal => SplitDir::Horizontal,
                 };
-                complete = self.add_split_in(window_id, split, Some(second.cwd.as_str()));
+                complete = self.add_split_in(
+                    window_id,
+                    split,
+                    Some(second.cwd.as_str()),
+                    second.tmux_session.as_deref(),
+                );
             }
             (None, None) => {}
             _ => complete = false,
@@ -1940,7 +2008,36 @@ impl App {
         complete
     }
 
+    fn confirm_busy_close(&self, count: usize) -> bool {
+        if count == 0 {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            platform::confirm_busy_close(count)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    fn busy_count(&self) -> usize {
+        self.windows
+            .values()
+            .flat_map(|tw| &tw.panes)
+            .filter(|pane| pane.is_busy())
+            .count()
+    }
+
     fn close_pane_or_window(&mut self, window_id: WindowId, event_loop: &ActiveEventLoop) {
+        let busy = self
+            .windows
+            .get(&window_id)
+            .is_some_and(|tw| tw.active().is_busy());
+        if !self.confirm_busy_close(usize::from(busy)) {
+            return;
+        }
         let tw = match self.windows.get_mut(&window_id) {
             Some(w) => w,
             None => return,
@@ -2106,6 +2203,11 @@ impl ApplicationHandler<AppEvent> for App {
         #[cfg(target_os = "macos")]
         {
             let proxy = self.proxy.clone();
+            let quit_proxy = self.proxy.clone();
+            platform::set_quit_callback(move || {
+                let _ = quit_proxy.send_event(AppEvent::QuitRequested);
+            });
+            platform::install_quit_handler();
             platform::set_new_tab_callback(move || {
                 let _ = proxy.send_event(AppEvent::NewTab);
             });
@@ -2154,7 +2256,17 @@ impl ApplicationHandler<AppEvent> for App {
             .map(|pane| pane.cwd.as_str());
 
         let proxy = self.proxy.clone();
-        let first_pane = match self.create_pane_in(window_id, &proxy, cols, rows, cwd) {
+        let first_pane = match self.create_pane_in(
+            window_id,
+            &proxy,
+            cols,
+            rows,
+            cwd,
+            first_saved
+                .as_ref()
+                .and_then(|w| w.panes.first())
+                .and_then(|p| p.tmux_session.as_deref()),
+        ) {
             Some(p) => p,
             None => return,
         };
@@ -2241,7 +2353,13 @@ impl ApplicationHandler<AppEvent> for App {
     ) {
         match event {
             WindowEvent::CloseRequested => {
-                self.close_window(window_id, event_loop);
+                let busy = self
+                    .windows
+                    .get(&window_id)
+                    .map_or(0, |tw| tw.panes.iter().filter(|p| p.is_busy()).count());
+                if self.confirm_busy_close(busy) {
+                    self.close_window(window_id, event_loop);
+                }
             }
 
             // Re-sync all tab numbers when a window gains focus — this fires
@@ -2658,6 +2776,24 @@ impl ApplicationHandler<AppEvent> for App {
         const SCROLL_PERIOD: Duration = Duration::from_millis(50);
         const SESSION_SAVE_PERIOD: Duration = Duration::from_secs(30);
         let now = Instant::now();
+        if self.pending_update.as_ref().is_some_and(|job| job.failed()) {
+            if let Some(job) = self.pending_update.take() {
+                eprintln!("term: update failed; see {}", job.log_path.display());
+            }
+        } else if self.pending_update.as_ref().is_some_and(|job| job.ready())
+            && self.busy_count() == 0
+        {
+            self.save_session_now();
+            if let Some(job) = self.pending_update.take() {
+                match job.authorize_install() {
+                    Ok(()) => {
+                        event_loop.exit();
+                        return;
+                    }
+                    Err(e) => eprintln!("term: cannot authorize update: {e}"),
+                }
+            }
+        }
 
         // Cheap periodic snapshot of the layout so a sudden SIGTERM from the
         // updater never loses more than ~30 s of state changes. Heavy lifting
@@ -2817,6 +2953,8 @@ impl ApplicationHandler<AppEvent> for App {
                             tw.panes.remove(pos);
                             tw.active_pane = tw.active_pane.min(tw.panes.len() - 1);
                             tw.split = None;
+                            let size = tw.window.inner_size();
+                            tw.on_resize(size.width, size.height);
                             tw.update_ghost();
                             tw.sync_title();
                             tw.window.request_redraw();
@@ -2832,6 +2970,11 @@ impl ApplicationHandler<AppEvent> for App {
             }
             AppEvent::NewTab => {
                 self.open_tab(event_loop);
+            }
+            AppEvent::QuitRequested => {
+                if self.confirm_busy_close(self.busy_count()) {
+                    event_loop.exit();
+                }
             }
             AppEvent::CheckForUpdates => {
                 self.begin_update_check();
@@ -3172,10 +3315,10 @@ fn write_shell_bootstrap_files(zdotdir: &Path, files: &ShellBootstrapFiles) -> s
     Ok(())
 }
 
-fn setup_shell_env(cmd: &mut CommandBuilder) {
+fn setup_shell_env(cmd: &mut CommandBuilder) -> Vec<(String, String)> {
     let home = match std::env::var("HOME") {
         Ok(h) => h,
-        Err(_) => return,
+        Err(_) => return Vec::new(),
     };
 
     let exe_dir = std::env::current_exe()
@@ -3191,11 +3334,12 @@ fn setup_shell_env(cmd: &mut CommandBuilder) {
         std::env::var("LC_ALL").is_ok(),
     );
     if write_shell_bootstrap_files(&zdotdir, &plan.files).is_err() {
-        return;
+        return Vec::new();
     }
-    for (key, value) in plan.env {
+    for (key, value) in &plan.env {
         cmd.env(key, value);
     }
+    plan.env
 }
 
 fn maybe_run_helper_mode() -> Option<i32> {

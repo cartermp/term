@@ -8,6 +8,7 @@ pub struct Preferences {
     pub font_size: f32,
     pub background_rgb: [u8; 3],
     pub background_alpha: u8,
+    pub use_tmux: bool,
 }
 
 impl Default for Preferences {
@@ -17,6 +18,7 @@ impl Default for Preferences {
             font_size: FONT_SIZE_PT,
             background_rgb: [bg.color.r, bg.color.g, bg.color.b],
             background_alpha: bg.alpha,
+            use_tmux: false,
         }
     }
 }
