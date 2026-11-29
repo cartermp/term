@@ -1,10 +1,12 @@
 use crate::config::*;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthChar;
 use vte::{Params, Perform};
 
 const SCROLLBACK_MAX: usize = 10_000;
+static NEXT_STATE_ID: AtomicU64 = AtomicU64::new(1);
 /// Cap on OSC-supplied strings (title, cwd, hyperlink URI) to bound how much
 /// memory a hostile or buggy program can chew up via a single escape sequence.
 const OSC_STRING_MAX: usize = 4096;
@@ -107,6 +109,7 @@ impl Cell {
 }
 
 pub struct TerminalState {
+    pub(crate) cache_id: u64,
     pub grid: Vec<Vec<Cell>>,
     /// Whether each live row continues into the following physical row due
     /// to automatic wrapping rather than an explicit line break.
@@ -208,6 +211,7 @@ impl TerminalState {
 impl TerminalState {
     pub fn new(cols: usize, rows: usize) -> Self {
         Self {
+            cache_id: NEXT_STATE_ID.fetch_add(1, Ordering::Relaxed),
             grid: vec![vec![Cell::default(); cols]; rows],
             grid_wrapped: vec![false; rows],
             scrollback: VecDeque::new(),

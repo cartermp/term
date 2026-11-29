@@ -551,7 +551,7 @@ pub struct PaneView<'a> {
 #[derive(Clone, PartialEq, Eq)]
 struct StaticPaneKey {
     has_label: bool,
-    state_ptr: usize,
+    state_id: u64,
     generation: u64,
     viewport_offset: usize,
     rows: usize,
@@ -580,7 +580,7 @@ impl StaticFrameKey {
             && self.panes.len() == panes.len()
             && self.panes.iter().zip(panes).all(|(cached, pane)| {
                 cached.has_label == pane.label.is_some()
-                    && cached.state_ptr == pane.state as *const TerminalState as usize
+                    && cached.state_id == pane.state.cache_id
                     && cached.generation == pane.state.generation
                     && cached.viewport_offset == pane.state.viewport_offset
                     && cached.rows == pane.state.rows
@@ -617,7 +617,7 @@ impl StaticFrameKey {
                 .iter()
                 .map(|pane| StaticPaneKey {
                     has_label: pane.label.is_some(),
-                    state_ptr: pane.state as *const TerminalState as usize,
+                    state_id: pane.state.cache_id,
                     generation: pane.state.generation,
                     viewport_offset: pane.state.viewport_offset,
                     rows: pane.state.rows,
@@ -1761,6 +1761,40 @@ mod tests {
 
     fn make_term(cols: usize, rows: usize) -> Terminal {
         Terminal::new(cols, rows)
+    }
+
+    #[test]
+    fn replacing_a_terminal_at_the_same_address_invalidates_the_frame() {
+        let mut term = make_term(10, 2);
+        let key = {
+            let pane = PaneView {
+                label: None,
+                x: 0.,
+                y: 0.,
+                width: 100.,
+                height: 40.,
+                state: &term.state,
+                show_cursor: true,
+                ghost: None,
+                selection: None,
+                url_underlines: &[],
+            };
+            StaticFrameKey::new(100, 40, &[pane], &[])
+        };
+        term = make_term(10, 2);
+        let pane = PaneView {
+            label: None,
+            x: 0.,
+            y: 0.,
+            width: 100.,
+            height: 40.,
+            state: &term.state,
+            show_cursor: true,
+            ghost: None,
+            selection: None,
+            url_underlines: &[],
+        };
+        assert!(!key.matches(100, 40, &[pane], &[]));
     }
 
     #[test]
