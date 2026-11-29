@@ -614,7 +614,7 @@ pub fn show_error_alert(title: &str, message: &str) {
 #[cfg(target_os = "macos")]
 pub fn confirm_update_install(current_version: &str, latest_version: &str) -> bool {
     let message = format!(
-        "A newer Term release is available.\n\nCurrent: {current_version}\nLatest: {latest_version}\n\nDownload now and restart after foreground commands finish. Layout and directories will be restored; ordinary shell processes will be replaced. Sessions started with --tmux will survive."
+        "A newer Term release is available.\n\nCurrent: {current_version}\nLatest: {latest_version}\n\nDownload now and restart after foreground commands finish and prompt input is clear. Layout and directories will be restored; ordinary shell processes will be replaced. Sessions started with --tmux will survive."
     );
     run_alert("Update Available", &message, Some("Later")) == Some(1000)
 }
@@ -624,7 +624,7 @@ pub fn confirm_busy_close(count: usize) -> bool {
     run_alert_buttons(
         "Close Running Sessions?",
         &format!(
-            "{count} session(s) have a running command or unknown foreground state. Closing will terminate them."
+            "{count} session(s) have running commands, unsent input, or unknown foreground state. Closing will terminate them."
         ),
         "Keep Open",
         Some("Close Sessions"),

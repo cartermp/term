@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PENDING_OPERATIONS: usize = 1024;
 
 #[derive(Default)]
 struct State {
@@ -64,7 +65,9 @@ impl Input {
                 state.error.as_deref().unwrap_or("PTY input closed"),
             ));
         }
-        if bytes.len() > MAX_PENDING_BYTES.saturating_sub(state.bytes) {
+        if bytes.len() > MAX_PENDING_BYTES.saturating_sub(state.bytes)
+            || state.queue.len() >= MAX_PENDING_OPERATIONS
+        {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "PTY input queue is full; wait for the command to read input",
@@ -144,6 +147,14 @@ mod tests {
             input.pending_bytes(),
             9,
             "a rejected paste must not be partially queued"
+        );
+        for _ in 1..MAX_PENDING_OPERATIONS {
+            input.send(b"x").unwrap();
+        }
+        assert_eq!(
+            input.send(b"x").unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "many tiny writes must also have a bounded operation count"
         );
         input.close();
         resume_tx.send(()).unwrap();

@@ -15,7 +15,8 @@ npm run --prefix tools/terminal-reference check
 ```
 
 The reference check replays the same JSONL traces through term and pinned
-xterm.js, then compares screen cells and cursor coordinates at checkpoints.
+xterm.js, then compares visible text and cursor coordinates at checkpoints. Style/mode
+semantics and synchronized presentation have separate unit/native checks.
 Fixtures in `tests/traces` are synthetic protocol regressions, including the
 three reported right-margin failures and an agent-like redraw. They are **not**
 captures of Claude Code or Copilot. Chunking/property tests exercise parser
@@ -55,7 +56,7 @@ Check and record outcomes for:
 | Scroll history while output continues; select and copy | Stable content/selection; header click or Cmd+Shift+L returns live |
 | Exit one split with `exit` | Remaining PTY immediately fills the window |
 | Close busy pane or Cmd+Q | Keep Open cancels; explicit close terminates the intended sessions |
-| Update while an agent runs | Staging finishes but restart waits; a failed layout save cancels installation |
+| Update while an agent runs or prompt text is unsent | Staging finishes but restart waits for an idle prompt; a failed layout save cancels installation |
 
 Capture screenshots with `screencapture -x <file.png>` on the Mac, including
 the styled-text fixture, narrow split panes and mixed-DPI results. The current
