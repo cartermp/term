@@ -158,6 +158,12 @@ impl FontBook {
     pub fn rasterize(&self, glyph: Glyph) -> (fontdue::Metrics, Vec<u8>) {
         self.fonts[glyph.font].rasterize_indexed(glyph.id, self.size)
     }
+
+    /// The glyph exists but has no ink, like a space.
+    pub fn is_blank(&self, glyph: Glyph) -> bool {
+        let metrics = self.fonts[glyph.font].metrics_indexed(glyph.id, self.size);
+        metrics.width == 0 || metrics.height == 0
+    }
 }
 
 #[cfg(test)]
@@ -173,6 +179,19 @@ mod tests {
             assert_ne!(glyph.id, 0);
             assert!(fonts.rasterize(glyph).1.iter().any(|&v| v != 0));
         }
+    }
+    #[test]
+    fn spaces_are_blank_rather_than_missing() {
+        let mut fonts = FontBook::new(14.0);
+        for c in [' ', '\u{a0}'] {
+            let glyph = fonts.resolve(c, Style::default());
+            assert_ne!(glyph.id, 0, "{c:?}");
+            assert!(fonts.is_blank(glyph), "{c:?}");
+        }
+        let replacement = fonts.replacement();
+        assert!(!fonts.is_blank(replacement));
+        let letter = fonts.resolve('a', Style::default());
+        assert!(!fonts.is_blank(letter));
     }
     #[test]
     fn bold_and_italic_select_real_distinct_faces() {

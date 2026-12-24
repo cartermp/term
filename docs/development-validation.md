@@ -109,7 +109,17 @@ Preferences live at `~/Library/Application Support/term/preferences.json`:
   "background_rgb": [26, 26, 26],
   "background_alpha": 255,
   "use_tmux": false,
-  "clipboard_read_policy": "paste"
+  "clipboard_read_policy": "paste",
+  "copy_on_select": false,
+  "notifications": true,
+  "notify_after_secs": 10,
+  "clipboard_write": true,
+  "confirm_multiline_paste": true,
+  "prompt_marks": true,
+  "dim_inactive": true,
+  "visual_bell": true,
+  "editor_command": "",
+  "keybindings": {}
 }
 ```
 
@@ -118,6 +128,40 @@ Cmd+plus/minus/0 and Appearance → Background save changes. Clipboard policy
 focus changes revoke it. `deny` refuses reads, and `always` explicitly grants
 programs access without a paste gesture. Cmd+V remains deliberate native text
 or image-path paste. Payloads over 8 MiB are not returned through OSC 52.
+
+## Native UX validation
+
+The portable suite covers selection, paste sanitising, key maps, layout
+geometry, hint scanning, overlay layout, notification policy and a real-zsh
+prompt-mark test. It cannot prove gestures, native notifications or pixels, so
+walk this list on the Mac after UI changes (`./scripts/manual-smoke.sh` prints
+it with fixtures):
+
+- Double-click a word, URL and path; triple-click a wrapped line; Shift+click
+  to extend; Alt+drag a rectangle; Alt+click on the prompt line moves the cursor.
+- Cmd+hover a `file.rs:12:3` path (status line, underline); Cmd+click opens the
+  editor at the line; Cmd+Shift+click reveals it. Set `editor_command` and repeat.
+- Paste a multi-line snippet into `/bin/cat` (confirmation) and at the zsh prompt
+  or into `vim` (no confirmation, they use bracketed paste); paste text containing `ESC[201~` and check it is stripped.
+- Drag a file with spaces in its name onto the window (hint overlay, quoted path).
+- Pinch to resize the font; two-finger double-tap in a split zooms the pane;
+  scroll sideways in `htop`/`less -S`-style programs that track the mouse.
+- Drag the scrollbar thumb and click the track; failed commands and search
+  matches show as ticks.
+- Split three ways, drag a divider, double-click it, zoom a pane, swap and
+  rotate panes, toggle broadcast; quit with `--restore-session` and confirm the
+  tree, sizes and directories return.
+- Run `sleep 12` in an unfocused window (notification), `printf '\a'` (flash,
+  Dock bounce when unfocused), `printf '\e]9;4;1;40\a'` (progress bar),
+  `printf '\e]52;c;aGk=\a'` (clipboard toast).
+- Cmd+Shift+P / H / E open the palette, history picker and quick select; the
+  right-click menu works with the mouse and keyboard.
+- Run a multi-line command, then insert it from the history picker (shown as
+  `a ↩ b`, not executed). Run `clear`; the picker and ghost text still offer it.
+- Put a bad value and an unknown action in `preferences.json` and start `term`:
+  each is named in a toast and the other settings still apply.
+- Run a failing command; the gutter bar turns red, the header shows `✗ exit N` and
+  Cmd+Shift+Up/Down/A/C act on it.
 
 ## Performance evidence
 

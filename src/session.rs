@@ -15,7 +15,7 @@ use std::path::PathBuf;
 /// snapshots with a different version.
 pub const SCHEMA_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct SavedSession {
     pub schema: u32,
     /// `CARGO_PKG_VERSION` at save time. Informational; mismatches are fine.
@@ -28,7 +28,7 @@ pub struct SavedSession {
     pub focused_window: Option<usize>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SavedWindow {
     /// Outer-frame top-left in physical screen coordinates. `None` when winit
     /// couldn't report a position (rare).
@@ -40,6 +40,10 @@ pub struct SavedWindow {
     pub split: Option<SavedSplit>,
     pub panes: Vec<SavedPane>,
     pub active_pane: usize,
+    /// Full split tree for windows with more than two panes. `split` stays
+    /// populated for two-pane windows so older builds can still read them.
+    #[serde(default)]
+    pub layout: Option<crate::layout::SavedNode>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -172,12 +176,29 @@ mod tests {
                         label: Some("build".into()),
                     },
                 ],
+                layout: Some(crate::layout::SavedNode::Split {
+                    dir: crate::layout::SplitDir::Vertical,
+                    ratio: 0.25,
+                    a: Box::new(crate::layout::SavedNode::Leaf { pane: 0 }),
+                    b: Box::new(crate::layout::SavedNode::Leaf { pane: 1 }),
+                }),
             }],
         };
 
         let json = serde_json::to_string(&s).unwrap();
         let back: SavedSession = serde_json::from_str(&json).unwrap();
         assert_eq!(s, back);
+    }
+
+    #[test]
+    fn windows_saved_before_layout_trees_still_load() {
+        let window: SavedWindow = serde_json::from_str(
+            r#"{"outer_x":null,"outer_y":null,"inner_w":800,"inner_h":600,
+                "split":"vertical","panes":[],"active_pane":0}"#,
+        )
+        .unwrap();
+        assert!(window.layout.is_none());
+        assert_eq!(window.split, Some(SavedSplit::Vertical));
     }
 
     #[test]

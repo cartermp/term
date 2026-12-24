@@ -1,4 +1,8 @@
 use crate::config::*;
+use crate::semantic::{
+    COMMAND_MAX, MarkState, Progress, ProgressKind, PromptMark, TerminalEvent, decode_shell_text,
+    sanitize_text,
+};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -12,6 +16,11 @@ static NEXT_STATE_ID: AtomicU64 = AtomicU64::new(1);
 const OSC_STRING_MAX: usize = 4096;
 const OSC_LINKS_MAX: usize = 4096;
 const OSC_LINK_BYTES_MAX: usize = 4 * 1024 * 1024;
+/// vte's default 1 KiB OSC buffer would truncate shell-buffer reports and
+/// clipboard writes; this one is large enough for both.
+pub const OSC_RAW_SIZE: usize = 128 * 1024;
+const MARKS_MAX: usize = 4096;
+const EVENTS_MAX: usize = 64;
 
 /// SGR underline style (4:N sub-parameter family).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -133,6 +142,23 @@ pub struct TerminalState {
     /// Current shell input buffer (OSC 9002 cursor-first framing; 9001 is legacy).
     pub input_buffer: String,
     pub command_running: bool,
+    /// The running command and its start. Kept apart from `marks` because
+    /// clearing the screen erases marks while the command carries on.
+    running: Option<(String, Instant)>,
+    /// Exit code and duration of the last finished command. The newest mark is
+    /// usually the prompt that followed it, so this is tracked separately.
+    pub last_result: Option<(Option<i32>, Duration)>,
+    /// Commands run in this session, oldest first and unique. zsh only writes
+    /// its history file on exit, and marks vanish when the screen is cleared.
+    pub recent_commands: VecDeque<String>,
+    /// Prompt/command marks from OSC 133, oldest first. Rows are absolute
+    /// (`lines_scrolled + grid_row`) so scrolling never invalidates them.
+    pub marks: VecDeque<PromptMark>,
+    /// Requests from the running program (bell, notifications, clipboard).
+    pub events: Vec<TerminalEvent>,
+    pub progress: Option<Progress>,
+    /// Timestamp of the chunk being parsed; command durations use it.
+    pub now: Instant,
     /// Cursor offset within `input_buffer` (0 = start).
     pub input_cursor: usize,
     /// Current working directory (sent via OSC 7 on each chpwd).
@@ -171,6 +197,14 @@ pub struct TerminalState {
     pub sync_output: bool,
     /// Whether insert-replace mode (IRM, CSI 4 h/l) is active.
     insert_mode: bool,
+    /// Last character printed, for REP (CSI b).
+    last_printed: Option<char>,
+    /// Column tab stops, one flag per column.
+    tab_stops: Vec<bool>,
+    /// DEC line drawing selected for G0/G1, and which of the two is active.
+    line_drawing: [bool; 2],
+    active_charset: usize,
+    saved_charset: ([bool; 2], usize),
     /// OSC 8 hyperlink URL table. Index 0 is unused; `link_id` in Cell is
     /// 1-based into this vec.
     pub links: Vec<String>,
@@ -209,6 +243,236 @@ impl TerminalState {
 }
 
 impl TerminalState {
+    /// Absolute row id for a grid row (negative = scrollback).
+    pub fn abs_row(&self, grid_row: i64) -> i64 {
+        self.lines_scrolled as i64 + grid_row
+    }
+
+    /// Grid row (negative = scrollback) for an absolute row id.
+    pub fn grid_row_of(&self, abs: i64) -> i64 {
+        abs - self.lines_scrolled as i64
+    }
+
+    fn row_in_history(&self, grid_row: i64) -> bool {
+        grid_row >= -(self.scrollback.len() as i64) && grid_row < self.rows as i64
+    }
+
+    pub fn push_event(&mut self, event: TerminalEvent) {
+        if event == TerminalEvent::Bell && self.events.last() == Some(&TerminalEvent::Bell) {
+            return;
+        }
+        if self.events.len() >= EVENTS_MAX {
+            self.events.remove(0);
+        }
+        self.events.push(event);
+    }
+
+    pub fn take_events(&mut self) -> Vec<TerminalEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// Drop marks whose prompt line has fallen out of the scrollback.
+    pub fn prune_marks(&mut self) {
+        let oldest = -(self.scrollback.len() as i64);
+        while self
+            .marks
+            .front()
+            .is_some_and(|mark| self.grid_row_of(mark.row) < oldest)
+        {
+            self.marks.pop_front();
+        }
+        while self.marks.len() > MARKS_MAX {
+            self.marks.pop_front();
+        }
+    }
+
+    /// Forget all scrollback and the marks that pointed into it.
+    pub fn clear_scrollback(&mut self) {
+        self.scrollback.clear();
+        self.scrollback_wrapped.clear();
+        self.viewport_offset = 0;
+        self.prune_marks();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// OSC 133;A — the shell is about to draw a prompt.
+    fn begin_prompt_mark(&mut self) {
+        if self.alt_screen {
+            return;
+        }
+        // A prompt that was replaced without running anything (empty Enter,
+        // Ctrl+C) is stale.
+        if self
+            .marks
+            .back()
+            .is_some_and(|mark| mark.state == MarkState::Prompt)
+        {
+            self.marks.pop_back();
+        }
+        // zsh's PROMPT_SP moves a partial line out of the way first.
+        let row = self.cursor_row as i64 + i64::from(self.cursor_col > 0);
+        self.marks.push_back(PromptMark::new(self.abs_row(row)));
+        self.prune_marks();
+    }
+
+    fn remember_command(&mut self, command: &str) {
+        // A leading space asks the shell not to record a command; honour it.
+        if command.trim().is_empty()
+            || command.starts_with(char::is_whitespace)
+            || command.chars().count() > COMMAND_MAX
+        {
+            return;
+        }
+        let command = command.trim_end();
+        self.recent_commands.retain(|known| known != command);
+        self.recent_commands.push_back(command.to_string());
+        if self.recent_commands.len() > 500 {
+            self.recent_commands.pop_front();
+        }
+    }
+
+    /// OSC 133;C — the typed command was accepted and is about to run.
+    fn begin_command(&mut self, command: String) {
+        self.command_running = true;
+        self.remember_command(&command);
+        let command = command.trim().to_string();
+        self.running = Some((command.clone(), self.now));
+        if self.alt_screen {
+            return;
+        }
+        let output_row = self.abs_row(self.cursor_row as i64 + i64::from(self.cursor_col > 0));
+        if !self
+            .marks
+            .back()
+            .is_some_and(|mark| mark.state == MarkState::Prompt)
+        {
+            // The prompt was drawn without a mark (cleared screen, Ctrl+L).
+            let row = self.abs_row(self.cursor_row.saturating_sub(1) as i64);
+            self.marks.push_back(PromptMark::new(row));
+        }
+        if let Some(mark) = self.marks.back_mut() {
+            mark.state = MarkState::Running;
+            mark.command = command;
+            mark.output_start = Some(output_row);
+            mark.output_end = None;
+            mark.duration = None;
+        }
+    }
+
+    /// OSC 133;D — the command finished with `exit_code`.
+    fn finish_command(&mut self, exit_code: Option<i32>) {
+        self.command_running = false;
+        self.progress = None;
+        let end_row = self.abs_row(self.cursor_row as i64 - i64::from(self.cursor_col == 0));
+        let Some((command, started)) = self.running.take() else {
+            return;
+        };
+        let duration = self.now.saturating_duration_since(started);
+        self.last_result = Some((exit_code, duration));
+        if let Some(mark) = self
+            .marks
+            .back_mut()
+            .filter(|mark| mark.state == MarkState::Running)
+        {
+            mark.duration = Some(duration);
+            mark.output_end = mark
+                .output_start
+                .filter(|start| end_row >= *start)
+                .map(|_| end_row);
+            mark.state = MarkState::Finished(exit_code);
+        }
+        self.push_event(TerminalEvent::CommandFinished {
+            command: sanitize_text(&command, 512),
+            exit_code,
+            duration,
+        });
+    }
+
+    /// Marks whose prompt row is inside the viewport, with their visual row.
+    pub fn visible_marks(&self, vis_rows: usize) -> Vec<(usize, &PromptMark)> {
+        if self.alt_screen {
+            return Vec::new();
+        }
+        let offset = self.viewport_offset.min(self.scrollback.len()) as i64;
+        let limit = vis_rows.min(self.rows) as i64;
+        self.marks
+            .iter()
+            .filter_map(|mark| {
+                let visual = self.grid_row_of(mark.row) + offset;
+                (0..limit)
+                    .contains(&visual)
+                    .then_some((visual as usize, mark))
+            })
+            .collect()
+    }
+
+    /// Grid row of the nearest prompt above `from_grid_row`.
+    pub fn prev_mark_row(&self, from_grid_row: i64) -> Option<i64> {
+        if self.alt_screen {
+            return None;
+        }
+        self.marks
+            .iter()
+            .rev()
+            .map(|mark| self.grid_row_of(mark.row))
+            .find(|row| *row < from_grid_row && self.row_in_history(*row))
+    }
+
+    /// Grid row of the nearest prompt below `from_grid_row`.
+    pub fn next_mark_row(&self, from_grid_row: i64) -> Option<i64> {
+        if self.alt_screen {
+            return None;
+        }
+        self.marks
+            .iter()
+            .map(|mark| self.grid_row_of(mark.row))
+            .find(|row| *row > from_grid_row && self.row_in_history(*row))
+    }
+
+    /// Selection endpoints covering a finished command's output, if any.
+    pub fn output_range(&self, mark: &PromptMark) -> Option<((i64, usize), (i64, usize))> {
+        let start = self.grid_row_of(mark.output_start?);
+        let end = self.grid_row_of(mark.output_end?);
+        (self.row_in_history(start) && self.row_in_history(end) && start <= end)
+            .then(|| ((start, 0), (end, self.cols.saturating_sub(1))))
+    }
+
+    /// The most recent command that finished and printed something.
+    pub fn last_output_mark(&self) -> Option<&PromptMark> {
+        self.marks.iter().rev().find(|mark| {
+            matches!(mark.state, MarkState::Finished(_)) && self.output_range(mark).is_some()
+        })
+    }
+
+    /// The running command and when it started.
+    pub fn running_command(&self) -> Option<(&str, Instant)> {
+        self.running
+            .as_ref()
+            .map(|(command, started)| (command.as_str(), *started))
+    }
+
+    fn drop_marks_on_screen(&mut self) {
+        let rows = self.rows as i64;
+        let lines = self.lines_scrolled as i64;
+        self.marks
+            .retain(|mark| !(0..rows).contains(&(mark.row - lines)));
+    }
+
+    fn color_query_response(&self, code: &[u8], color: Color, bell: bool) -> Vec<u8> {
+        let component = |v: u8| u16::from(v) * 257;
+        let terminator = if bell { "\x07" } else { "\x1b\\" };
+        format!(
+            "\x1b]{};rgb:{:04x}/{:04x}/{:04x}{terminator}",
+            String::from_utf8_lossy(code),
+            component(color.r),
+            component(color.g),
+            component(color.b)
+        )
+        .into_bytes()
+    }
+}
+
+impl TerminalState {
     pub fn new(cols: usize, rows: usize) -> Self {
         Self {
             cache_id: NEXT_STATE_ID.fetch_add(1, Ordering::Relaxed),
@@ -228,8 +492,15 @@ impl TerminalState {
             scroll_bottom: rows.saturating_sub(1),
             title: String::from("term"),
             pending_responses: Vec::new(),
+            running: None,
+            last_result: None,
+            recent_commands: VecDeque::new(),
             input_buffer: String::new(),
             command_running: false,
+            marks: VecDeque::new(),
+            events: Vec::new(),
+            progress: None,
+            now: Instant::now(),
             input_cursor: 0,
             current_dir: std::env::var("HOME").unwrap_or_default(),
             ui_input_changed: false,
@@ -260,6 +531,11 @@ impl TerminalState {
             mouse_sgr: false,
             sync_output: false,
             insert_mode: false,
+            last_printed: None,
+            tab_stops: (0..cols).map(|col| col % 8 == 0).collect(),
+            line_drawing: [false; 2],
+            active_charset: 0,
+            saved_charset: ([false; 2], 0),
             links: Vec::new(),
             current_link_id: 0,
         }
@@ -367,6 +643,15 @@ impl TerminalState {
             snapshot.scrollback_wrapped[i] = self.scrollback_wrapped[i];
         }
         snapshot.viewport_offset = self.viewport_offset;
+        snapshot.lines_scrolled = self.lines_scrolled;
+        let top = -(self.viewport_offset.min(self.scrollback.len()) as i64);
+        snapshot.marks = self
+            .marks
+            .iter()
+            .filter(|mark| self.grid_row_of(mark.row) >= top)
+            .cloned()
+            .collect();
+        snapshot.progress = self.progress;
         snapshot.generation = self.generation;
         snapshot.cursor_row = self.cursor_row;
         snapshot.cursor_col = self.cursor_col;
@@ -428,6 +713,9 @@ impl TerminalState {
         let rows = rows.max(1);
         if cols == self.cols && rows == self.rows {
             return;
+        }
+        for col in self.tab_stops.len()..cols {
+            self.tab_stops.push(col % 8 == 0);
         }
 
         if self.alt_screen {
@@ -551,6 +839,8 @@ impl TerminalState {
         let old_cols = self.cols.max(1);
         let scrollback_len = self.scrollback.len();
         let cursor_source_row = scrollback_len + self.cursor_row;
+        let old_marks = std::mem::take(&mut self.marks);
+        let lines_scrolled = self.lines_scrolled as i64;
 
         let old_scrollback = std::mem::take(&mut self.scrollback);
         let old_scrollback_wrapped = std::mem::take(&mut self.scrollback_wrapped);
@@ -573,8 +863,14 @@ impl TerminalState {
         let mut cursor_reflowed = None;
         let mut logical = Vec::new();
         let mut logical_cursor = None;
+        // Marks follow their text through the reflow: remember which logical
+        // line each source row belongs to, the row's offset inside it, and
+        // where each logical line starts.
+        let mut unit_of_row = Vec::with_capacity(source.len());
+        let mut unit_starts: Vec<usize> = Vec::new();
 
         for (source_idx, (row, wrapped)) in source.into_iter().enumerate() {
+            unit_of_row.push((unit_starts.len(), logical.len()));
             let mut used = if wrapped {
                 old_cols
             } else {
@@ -596,6 +892,7 @@ impl TerminalState {
                 logical.push(row.get(col).copied().unwrap_or_default());
             }
             if !wrapped {
+                unit_starts.push(physical_rows.len());
                 Self::emit_reflowed_line(
                     &logical,
                     logical_cursor,
@@ -609,6 +906,7 @@ impl TerminalState {
             }
         }
         if !logical.is_empty() {
+            unit_starts.push(physical_rows.len());
             Self::emit_reflowed_line(
                 &logical,
                 logical_cursor,
@@ -623,12 +921,21 @@ impl TerminalState {
             physical_wrapped.push(false);
         }
 
+        let physical_len = physical_rows.len();
+        let physical_widths: Vec<usize> = physical_rows.iter().map(Vec::len).collect();
         let (cursor_abs_row, cursor_col, cursor_wrap_next) =
             cursor_reflowed.unwrap_or((0, 0, false));
         // Keep the cursor at its existing visual row whenever the new height
         // permits it. This preserves the prompt and recent command above it
         // instead of blindly bottom-anchoring and pushing them into scrollback.
-        let desired_cursor_row = self.cursor_row.min(rows - 1);
+        // A full screen that grows (say, after closing a split) shows the lines
+        // above it again rather than leaving the new space blank.
+        let was_full = self.cursor_row + 1 >= self.rows;
+        let desired_cursor_row = if was_full && rows > self.rows {
+            rows - 1
+        } else {
+            self.cursor_row.min(rows - 1)
+        };
         let grid_start = cursor_abs_row
             .saturating_sub(desired_cursor_row)
             .min(physical_rows.len().saturating_sub(1));
@@ -663,6 +970,45 @@ impl TerminalState {
         self.cursor_col = cursor_col.min(cols - 1);
         self.wrap_next = cursor_wrap_next;
         self.viewport_offset = self.viewport_offset.min(self.scrollback.len());
+
+        let remap = |abs: i64, to_end: bool| -> Option<i64> {
+            let source_row = usize::try_from(abs - lines_scrolled + scrollback_len as i64).ok()?;
+            let (unit, offset) = *unit_of_row.get(source_row)?;
+            let first = *unit_starts.get(unit)?;
+            let last = unit_starts
+                .get(unit + 1)
+                .copied()
+                .unwrap_or(physical_len)
+                .checked_sub(1)?;
+            // The end of a row is just before the start of its continuation.
+            let offset = if to_end {
+                match unit_of_row.get(source_row + 1) {
+                    Some(&(next, start)) if next == unit => start.saturating_sub(1),
+                    _ => usize::MAX,
+                }
+            } else {
+                offset
+            };
+            let mut physical = first;
+            let mut end = physical_widths[first];
+            while physical < last && offset >= end {
+                physical += 1;
+                end += physical_widths[physical];
+            }
+            let grid_row = physical as i64 - grid_start as i64;
+            (-(self.scrollback.len() as i64)..rows as i64)
+                .contains(&grid_row)
+                .then_some(lines_scrolled + grid_row)
+        };
+        self.marks = old_marks
+            .into_iter()
+            .filter_map(|mut mark| {
+                mark.row = remap(mark.row, false)?;
+                mark.output_start = mark.output_start.and_then(|row| remap(row, false));
+                mark.output_end = mark.output_end.and_then(|row| remap(row, true));
+                Some(mark)
+            })
+            .collect();
     }
 
     fn scroll_up(&mut self, n: usize) {
@@ -727,6 +1073,40 @@ impl TerminalState {
             row.fill(Cell::default());
         }
         self.grid_wrapped[top..top + count].fill(false);
+    }
+
+    fn tab_forward(&mut self, count: usize) {
+        let last = self.cols.saturating_sub(1);
+        for _ in 0..count.min(self.cols) {
+            self.cursor_col = (self.cursor_col + 1..last)
+                .find(|&col| self.tab_stops.get(col) == Some(&true))
+                .unwrap_or(last);
+        }
+    }
+
+    fn tab_backward(&mut self, count: usize) {
+        for _ in 0..count.min(self.cols) {
+            self.cursor_col = (0..self.cursor_col)
+                .rev()
+                .find(|&col| self.tab_stops.get(col) == Some(&true))
+                .unwrap_or(0);
+        }
+    }
+
+    fn save_cursor(&mut self) {
+        self.saved_cursor = (self.cursor_row, self.cursor_col);
+        self.saved_attrs = self.attrs;
+        self.saved_wrap_next = self.wrap_next;
+        self.saved_charset = (self.line_drawing, self.active_charset);
+    }
+
+    fn restore_cursor(&mut self) {
+        (self.cursor_row, self.cursor_col) = self.saved_cursor;
+        self.attrs = self.saved_attrs;
+        self.wrap_next = self.saved_wrap_next;
+        (self.line_drawing, self.active_charset) = self.saved_charset;
+        self.cursor_row = self.cursor_row.min(self.rows.saturating_sub(1));
+        self.cursor_col = self.cursor_col.min(self.cols.saturating_sub(1));
     }
 
     fn put_char(&mut self, c: char) {
@@ -952,6 +1332,9 @@ impl TerminalState {
                     }
                 }
                 self.grid_wrapped.fill(false);
+                if !self.alt_screen {
+                    self.drop_marks_on_screen();
+                }
             }
             3 => {
                 // ED 3: erase display and clear scrollback (xterm extension).
@@ -964,6 +1347,9 @@ impl TerminalState {
                 self.scrollback_wrapped.clear();
                 self.grid_wrapped.fill(false);
                 self.viewport_offset = 0;
+                if !self.alt_screen {
+                    self.marks.clear();
+                }
             }
             _ => {}
         }
@@ -1135,6 +1521,11 @@ fn is_regional_indicator(c: char) -> bool {
 
 impl Perform for TerminalState {
     fn print(&mut self, c: char) {
+        let c = if self.line_drawing[self.active_charset] {
+            line_drawing_char(c)
+        } else {
+            c
+        };
         if is_grapheme_extend(c) {
             // Zero-width combiner: attach to the previous cell, do not advance cursor.
             self.extend_last_cluster(c);
@@ -1144,11 +1535,16 @@ impl Perform for TerminalState {
             self.last_was_regional_indicator = false;
         } else {
             self.put_char(c);
+            self.last_printed = Some(c);
             self.last_was_regional_indicator = is_regional_indicator(c);
         }
     }
 
     fn execute(&mut self, byte: u8) {
+        if byte == 0x07 {
+            self.push_event(TerminalEvent::Bell);
+            return;
+        }
         self.wrap_next = false;
         self.last_was_regional_indicator = false;
         match byte {
@@ -1158,9 +1554,10 @@ impl Perform for TerminalState {
                 }
             }
             0x09 => {
-                let next = (self.cursor_col / 8 + 1) * 8;
-                self.cursor_col = next.min(self.cols.saturating_sub(1));
+                self.tab_forward(1);
             }
+            0x0e => self.active_charset = 1,
+            0x0f => self.active_charset = 0,
             0x0a..=0x0c => {
                 if let Some(wrapped) = self.grid_wrapped.get_mut(self.cursor_row) {
                     *wrapped = false;
@@ -1184,7 +1581,7 @@ impl Perform for TerminalState {
         if inter == 0
             && matches!(
                 action,
-                'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'G' | 'H' | 'f' | 'd' | 'J' | 'K' | 'X'
+                'A'..='H' | '`' | 'a' | 'd'..='f' | 'I' | 'J' | 'K' | 'X' | 'Z'
             )
         {
             self.wrap_next = false;
@@ -1218,14 +1615,14 @@ impl Perform for TerminalState {
                 let n = p0.max(1) as usize;
                 self.cursor_row = self.cursor_row.saturating_sub(n);
             }
-            (0, 'B') => {
+            (0, 'B') | (0, 'e') => {
                 let n = p0.max(1) as usize;
                 self.cursor_row = self
                     .cursor_row
                     .saturating_add(n)
                     .min(self.rows.saturating_sub(1));
             }
-            (0, 'C') => {
+            (0, 'C') | (0, 'a') => {
                 let n = p0.max(1) as usize;
                 self.cursor_col = (self.cursor_col + n).min(self.cols.saturating_sub(1));
             }
@@ -1243,7 +1640,27 @@ impl Perform for TerminalState {
                 self.cursor_row = self.cursor_row.saturating_sub(n);
                 self.cursor_col = 0;
             }
-            (0, 'G') => {
+            (0, 'b') => {
+                // More than a screenful repeats itself, so cap hostile counts.
+                let count = (p0.max(1) as usize).min(self.cols * self.rows);
+                if let Some(c) = self.last_printed {
+                    for _ in 0..count {
+                        self.put_char(c);
+                    }
+                }
+            }
+            (0, 'I') => self.tab_forward(p0.max(1) as usize),
+            (0, 'Z') => self.tab_backward(p0.max(1) as usize),
+            (0, 'g') => match p0 {
+                0 => {
+                    if let Some(stop) = self.tab_stops.get_mut(self.cursor_col) {
+                        *stop = false;
+                    }
+                }
+                3 => self.tab_stops.fill(false),
+                _ => {}
+            },
+            (0, 'G') | (0, '`') => {
                 self.cursor_col = (p0.max(1) as usize - 1).min(self.cols.saturating_sub(1));
             }
             (0, 'H') | (0, 'f') => {
@@ -1349,16 +1766,10 @@ impl Perform for TerminalState {
                 }
             }
             (0, 's') => {
-                self.saved_cursor = (self.cursor_row, self.cursor_col);
-                self.saved_attrs = self.attrs;
-                self.saved_wrap_next = self.wrap_next;
+                self.save_cursor();
             }
             (0, 'u') => {
-                (self.cursor_row, self.cursor_col) = self.saved_cursor;
-                self.attrs = self.saved_attrs;
-                self.wrap_next = self.saved_wrap_next;
-                self.cursor_row = self.cursor_row.min(self.rows.saturating_sub(1));
-                self.cursor_col = self.cursor_col.min(self.cols.saturating_sub(1));
+                self.restore_cursor();
             }
             (0, 'h') => {
                 for &param in &p {
@@ -1452,22 +1863,33 @@ impl Perform for TerminalState {
         }
     }
 
-    fn esc_dispatch(&mut self, _intermediates: &[u8], _ignore: bool, byte: u8) {
+    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+        match intermediates {
+            [] => {}
+            [b'('] => {
+                self.line_drawing[0] = byte == b'0';
+                return;
+            }
+            [b')'] => {
+                self.line_drawing[1] = byte == b'0';
+                return;
+            }
+            _ => return,
+        }
         if matches!(byte, b'D' | b'E' | b'M') {
             self.wrap_next = false;
         }
         match byte {
             b'7' => {
-                self.saved_cursor = (self.cursor_row, self.cursor_col);
-                self.saved_attrs = self.attrs;
-                self.saved_wrap_next = self.wrap_next;
+                self.save_cursor();
             }
             b'8' => {
-                (self.cursor_row, self.cursor_col) = self.saved_cursor;
-                self.attrs = self.saved_attrs;
-                self.wrap_next = self.saved_wrap_next;
-                self.cursor_row = self.cursor_row.min(self.rows.saturating_sub(1));
-                self.cursor_col = self.cursor_col.min(self.cols.saturating_sub(1));
+                self.restore_cursor();
+            }
+            b'H' => {
+                if let Some(stop) = self.tab_stops.get_mut(self.cursor_col) {
+                    *stop = true;
+                }
             }
             b'D' => {
                 if let Some(wrapped) = self.grid_wrapped.get_mut(self.cursor_row) {
@@ -1490,7 +1912,9 @@ impl Perform for TerminalState {
                 }
             }
             b'c' => {
+                let recent_commands = std::mem::take(&mut self.recent_commands);
                 *self = TerminalState::new(self.cols, self.rows);
+                self.recent_commands = recent_commands;
                 self.ui_input_changed = true;
                 self.ui_title_changed = true;
             }
@@ -1498,7 +1922,7 @@ impl Perform for TerminalState {
         }
     }
 
-    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+    fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
         if params.is_empty() {
             return;
         }
@@ -1519,6 +1943,7 @@ impl Perform for TerminalState {
                 if buffer.len() > 64 * 1024 {
                     return;
                 }
+                let buffer = decode_shell_text(&buffer);
                 let cursor = cursor.min(buffer.chars().count());
                 if self.input_buffer != buffer || self.input_cursor != cursor {
                     self.input_buffer = buffer;
@@ -1527,10 +1952,97 @@ impl Perform for TerminalState {
                 }
             }
             b"133" => match params.get(1).copied() {
-                Some(b"C") => self.command_running = true,
-                Some(b"D") => self.command_running = false,
+                Some(b"A") => self.begin_prompt_mark(),
+                Some(b"C") => {
+                    let command = params[2..]
+                        .iter()
+                        .filter_map(|p| std::str::from_utf8(p).ok())
+                        .collect::<Vec<_>>()
+                        .join(";");
+                    self.begin_command(
+                        decode_shell_text(&command)
+                            .chars()
+                            .take(COMMAND_MAX + 1)
+                            .collect(),
+                    );
+                }
+                Some(b"D") => {
+                    let code = params
+                        .get(2)
+                        .and_then(|p| std::str::from_utf8(p).ok())
+                        .and_then(|p| p.parse::<i32>().ok());
+                    self.finish_command(code);
+                }
                 _ => {}
             },
+            b"9" if params.len() >= 2 => {
+                // ConEmu progress is `9;4;state;percent`; everything else is a
+                // plain iTerm2-style notification message.
+                if params[1] == b"4"
+                    && let Some(state) = params.get(2).and_then(|p| std::str::from_utf8(p).ok())
+                {
+                    let percent = params
+                        .get(3)
+                        .and_then(|p| std::str::from_utf8(p).ok())
+                        .and_then(|p| p.parse::<u8>().ok())
+                        .unwrap_or(0)
+                        .min(100);
+                    self.progress = match state {
+                        "1" => Some(Progress {
+                            kind: ProgressKind::Normal,
+                            percent,
+                        }),
+                        "2" => Some(Progress {
+                            kind: ProgressKind::Error,
+                            percent,
+                        }),
+                        "3" => Some(Progress {
+                            kind: ProgressKind::Indeterminate,
+                            percent: 0,
+                        }),
+                        "4" => Some(Progress {
+                            kind: ProgressKind::Warning,
+                            percent,
+                        }),
+                        _ => None,
+                    };
+                } else {
+                    let body = params[1..]
+                        .iter()
+                        .filter_map(|p| std::str::from_utf8(p).ok())
+                        .collect::<Vec<_>>()
+                        .join(";");
+                    let body = sanitize_text(&body, 240);
+                    if !body.is_empty() {
+                        self.push_event(TerminalEvent::Notify {
+                            title: String::new(),
+                            body,
+                        });
+                    }
+                }
+            }
+            b"777" if params.len() >= 3 && params[1] == b"notify" => {
+                let title = std::str::from_utf8(params[2]).unwrap_or_default();
+                let body = params[3..]
+                    .iter()
+                    .filter_map(|p| std::str::from_utf8(p).ok())
+                    .collect::<Vec<_>>()
+                    .join(";");
+                let body = sanitize_text(&body, 240);
+                let title = sanitize_text(title, 80);
+                if !body.is_empty() || !title.is_empty() {
+                    self.push_event(TerminalEvent::Notify { title, body });
+                }
+            }
+            b"10" | b"11" | b"12" if params.len() >= 2 && params[1] == b"?" => {
+                let color = match params[0] {
+                    b"10" => DEFAULT_FG,
+                    b"11" => DEFAULT_BG,
+                    _ => CURSOR_COLOR,
+                };
+                let response = self.color_query_response(params[0], color, bell_terminated);
+                self.pending_responses.push(response);
+            }
             b"0" | b"2" => {
                 if params.len() >= 2
                     && let Ok(s) = std::str::from_utf8(params[1])
@@ -1568,6 +2080,17 @@ impl Perform for TerminalState {
                 // A "?" payload is a read query; anything else is a write.
                 if params.len() >= 3 && params[2] == b"?" {
                     self.osc_52_query = true;
+                } else if params.len() >= 3 {
+                    use base64::Engine as _;
+                    if params[2].len() + 64 >= OSC_RAW_SIZE {
+                        self.push_event(TerminalEvent::ClipboardTooLarge);
+                    } else if let Ok(bytes) =
+                        base64::engine::general_purpose::STANDARD.decode(params[2])
+                        && let Ok(text) = String::from_utf8(bytes)
+                        && !text.is_empty()
+                    {
+                        self.push_event(TerminalEvent::ClipboardWrite(text));
+                    }
                 }
             }
             b"9001" => {
@@ -1662,13 +2185,27 @@ impl TerminalState {
         self.keyboard_stack.clear();
         self.mouse_sgr = false;
         self.insert_mode = false;
+        self.line_drawing = [false; 2];
+        self.active_charset = 0;
         self.auto_wrap = true;
         self.wrap_next = false;
     }
 }
 
+/// DEC Special Graphics: the glyphs `ESC ( 0` maps onto ASCII.
+fn line_drawing_char(c: char) -> char {
+    const GLYPHS: [char; 31] = [
+        '◆', '▒', '␉', '␌', '␍', '␊', '°', '±', '␤', '␋', '┘', '┐', '┌', '└', '┼', '⎺', '⎻', '─',
+        '⎼', '⎽', '├', '┤', '┴', '┬', '│', '≤', '≥', 'π', '≠', '£', '·',
+    ];
+    match c {
+        '`'..='~' => GLYPHS[c as usize - '`' as usize],
+        c => c,
+    }
+}
+
 pub struct Terminal {
-    parser: vte::Parser,
+    parser: Box<vte::Parser<OSC_RAW_SIZE>>,
     pub state: TerminalState,
     committed: Option<Box<TerminalState>>,
     sync_deadline: Option<Instant>,
@@ -1677,7 +2214,7 @@ pub struct Terminal {
 impl Terminal {
     pub fn new(cols: usize, rows: usize) -> Self {
         Self {
-            parser: vte::Parser::new(),
+            parser: Box::new(vte::Parser::new_with_size()),
             state: TerminalState::new(cols, rows),
             committed: None,
             sync_deadline: None,
@@ -1690,6 +2227,7 @@ impl Terminal {
 
     pub fn process_at(&mut self, bytes: &[u8], now: Instant) {
         let generation = self.state.generation;
+        self.state.now = now;
         self.expire_sync(now);
         for &b in bytes {
             let was_sync = self.state.sync_output;
@@ -1702,6 +2240,7 @@ impl Terminal {
                 self.sync_deadline = None;
             }
         }
+        self.state.prune_marks();
         self.state.generation = generation.wrapping_add(1);
     }
 
@@ -1767,6 +2306,24 @@ mod tests {
     }
 
     #[test]
+    fn growing_a_full_screen_brings_history_back_but_a_cleared_one_stays_put() {
+        let mut term = Terminal::new(20, 8);
+        term.process(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\n$ ");
+        term.resize(20, 3);
+        assert_eq!(term.state.scrollback.len(), 3);
+        term.resize(20, 8);
+        assert_eq!(row_text(&term.state.grid[0]), "one");
+        assert_eq!(term.state.cursor_row, 5);
+        assert!(term.state.scrollback.is_empty());
+
+        term.resize(20, 3);
+        term.process(b"\x1b[H\x1b[2J$ ");
+        term.resize(20, 8);
+        assert_eq!(row_text(&term.state.grid[0]), "$");
+        assert_eq!(term.state.cursor_row, 0);
+    }
+
+    #[test]
     fn full_history_resize_preserves_logical_lines_and_styles() {
         let mut term = Terminal::new(120, 40);
         for index in 0..2000 {
@@ -1803,6 +2360,291 @@ mod tests {
         assert!(term.state.command_running);
         term.process(b"\x1b]133;D;0\x07");
         assert!(!term.state.command_running);
+    }
+
+    const MARK_A: &str = "\x1b]133;A\x1b\\";
+
+    fn mark_c(command: &str) -> String {
+        format!("\x1b]133;C;{command}\x1b\\")
+    }
+
+    fn mark_d(code: i32) -> String {
+        format!("\x1b]133;D;{code}\x1b\\")
+    }
+
+    #[test]
+    fn clearing_scrollback_keeps_the_screen_and_live_marks() {
+        let mut t = Terminal::new(10, 3);
+        t.process(b"\x1b]133;A\x07$ a\r\n\x1b]133;C;a\x07out\r\n\x1b]133;D;0\x07");
+        t.process(b"1\r\n2\r\n3\r\n4\r\n\x1b]133;A\x07$ ");
+        assert!(!t.state.scrollback.is_empty());
+        let marks_before = t.state.marks.len();
+        t.state.clear_scrollback();
+        assert!(t.state.scrollback.is_empty());
+        assert_eq!(t.state.viewport_offset, 0);
+        assert!(t.state.marks.len() < marks_before);
+        assert!(t.state.marks.back().is_some());
+        assert_eq!(t.state.grid.len(), 3);
+    }
+
+    #[test]
+    fn prompt_marks_follow_a_command_through_its_life_cycle() {
+        let mut term = Terminal::new(20, 8);
+        let t0 = Instant::now();
+        term.process_at(format!("{MARK_A}$ ls").as_bytes(), t0);
+        assert_eq!(term.state.marks.len(), 1);
+        assert_eq!(term.state.marks[0].state, MarkState::Prompt);
+        term.process_at(format!("\r\n{}", mark_c("ls -la")).as_bytes(), t0);
+        assert_eq!(term.state.marks[0].state, MarkState::Running);
+        assert_eq!(term.state.running_command().map(|(c, _)| c), Some("ls -la"));
+        term.process_at(b"one\r\ntwo\r\n", t0 + Duration::from_millis(1500));
+        term.process_at(
+            format!("{}{MARK_A}$ ", mark_d(2)).as_bytes(),
+            t0 + Duration::from_millis(1500),
+        );
+        let first = &term.state.marks[0];
+        assert_eq!(first.state, MarkState::Finished(Some(2)));
+        assert_eq!(first.command, "ls -la");
+        assert_eq!(first.duration, Some(Duration::from_millis(1500)));
+        assert_eq!(term.state.grid_row_of(first.row), 0);
+        assert_eq!(term.state.output_range(first), Some(((1, 0), (2, 19))));
+        assert_eq!(term.state.marks[1].state, MarkState::Prompt);
+        assert_eq!(term.state.grid_row_of(term.state.marks[1].row), 3);
+        assert_eq!(
+            term.state.take_events(),
+            vec![TerminalEvent::CommandFinished {
+                command: "ls -la".into(),
+                exit_code: Some(2),
+                duration: Duration::from_millis(1500),
+            }]
+        );
+        assert_eq!(
+            term.state.last_result,
+            Some((Some(2), Duration::from_millis(1500)))
+        );
+        assert!(!term.state.command_running);
+    }
+
+    #[test]
+    fn marks_stay_on_their_lines_while_the_screen_scrolls() {
+        let mut term = Terminal::new(10, 3);
+        term.process(format!("{MARK_A}p1\r\n{}a\r\n{}", mark_c("c1"), mark_d(0)).as_bytes());
+        term.process(format!("{MARK_A}p2\r\n{}b\r\nc\r\n{}", mark_c("c2"), mark_d(1)).as_bytes());
+        let rows: Vec<i64> = term
+            .state
+            .marks
+            .iter()
+            .map(|m| term.state.grid_row_of(m.row))
+            .collect();
+        assert_eq!(rows, vec![-3, 0 - 1]);
+        assert_eq!(term.state.prev_mark_row(0), Some(-1));
+        assert_eq!(term.state.prev_mark_row(-1), Some(-3));
+        assert_eq!(term.state.prev_mark_row(-3), None);
+        assert_eq!(term.state.next_mark_row(-3), Some(-1));
+        assert_eq!(term.state.next_mark_row(-1), None);
+        term.state.scroll_viewport(3);
+        let visible: Vec<usize> = term
+            .state
+            .visible_marks(3)
+            .iter()
+            .map(|(row, _)| *row)
+            .collect();
+        assert_eq!(visible, vec![0, 2]);
+        assert!(
+            term.state
+                .last_output_mark()
+                .is_some_and(|m| m.command == "c2")
+        );
+    }
+
+    #[test]
+    fn marks_on_a_soft_wrapped_line_survive_a_resize_round_trip() {
+        // zsh pads a partial line with spaces, so the prompt after it lands on
+        // the continuation of a soft-wrapped row.
+        let mut term = Terminal::new(20, 6);
+        term.process(format!("{:<20} \r{MARK_A}prompt\r\nout\r\n", "c#").as_bytes());
+        let marked = |term: &Terminal| {
+            let row = term.state.grid_row_of(term.state.marks[0].row);
+            term.state.grid[usize::try_from(row).unwrap()][0].c
+        };
+        assert_eq!(marked(&term), 'p');
+        term.resize(10, 6);
+        assert_eq!(marked(&term), 'p');
+        term.resize(20, 6);
+        assert_eq!(marked(&term), 'p');
+    }
+
+    #[test]
+    fn marks_fall_off_with_scrollback_and_alt_screen_hides_them() {
+        let mut term = Terminal::new(10, 2);
+        term.process(format!("{MARK_A}p").as_bytes());
+        for _ in 0..(SCROLLBACK_MAX + 10) {
+            term.process(b"\r\nx");
+        }
+        assert!(term.state.marks.is_empty());
+        term.process(format!("\r\n{MARK_A}q").as_bytes());
+        assert_eq!(term.state.visible_marks(2).len(), 1);
+        term.process(b"\x1b[?1049h");
+        assert!(term.state.visible_marks(2).is_empty());
+        assert_eq!(term.state.prev_mark_row(10), None);
+        term.process(format!("{MARK_A}ignored").as_bytes());
+        term.process(b"\x1b[?1049l");
+        assert_eq!(term.state.marks.len(), 1);
+    }
+
+    #[test]
+    fn empty_prompts_replace_each_other_and_partial_lines_move_the_mark_down() {
+        let mut term = Terminal::new(10, 6);
+        term.process(format!("{MARK_A}$ {MARK_A}$ ").as_bytes());
+        assert_eq!(term.state.marks.len(), 1);
+        term.process(b"\r\npartial");
+        term.process(MARK_A.as_bytes());
+        assert_eq!(term.state.grid_row_of(term.state.marks[0].row), 2);
+    }
+
+    #[test]
+    fn clearing_the_screen_drops_marks_but_keeps_tracking_the_command() {
+        let mut term = Terminal::new(10, 4);
+        term.process(format!("{MARK_A}$ clear\r\n{}", mark_c("clear")).as_bytes());
+        term.process(b"\x1b[H\x1b[2J");
+        assert!(term.state.marks.is_empty());
+        assert_eq!(term.state.running_command().map(|(c, _)| c), Some("clear"));
+        term.process(mark_d(0).as_bytes());
+        assert_eq!(term.state.take_events().len(), 1);
+        assert_eq!(term.state.last_result.map(|(code, _)| code), Some(Some(0)));
+        assert!(term.state.running_command().is_none());
+        assert!(!term.state.command_running);
+        // The next command still gets a mark even though no prompt was marked.
+        term.process(format!("\r\n$ ls\r\n{}", mark_c("ls")).as_bytes());
+        assert_eq!(term.state.marks.len(), 1);
+        term.process(b"\x1b[3J");
+        assert!(term.state.marks.is_empty());
+    }
+
+    fn grid_row_text(term: &Terminal, grid_row: i64) -> String {
+        let state = &term.state;
+        let row = if grid_row < 0 {
+            state
+                .scrollback
+                .get((state.scrollback.len() as i64 + grid_row) as usize)
+        } else {
+            state.grid.get(grid_row as usize)
+        };
+        row.map(|r| r.iter().map(|c| c.c).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn marks_follow_their_logical_lines_through_reflow() {
+        let mut term = Terminal::new(20, 6);
+        term.process(format!("{MARK_A}$ one\r\n{}out\r\n{}", mark_c("one"), mark_d(0)).as_bytes());
+        term.process(format!("{MARK_A}$ a-long-command-line!").as_bytes());
+        term.resize(8, 6);
+        assert_eq!(term.state.marks.len(), 2);
+        let first = term.state.marks[0].clone();
+        let row = term.state.grid_row_of(first.row);
+        assert!(
+            grid_row_text(&term, row).starts_with("$ one"),
+            "{}",
+            grid_row_text(&term, row)
+        );
+        let ((start, _), (end, _)) = term.state.output_range(&first).unwrap();
+        assert_eq!(
+            (grid_row_text(&term, start).trim_end(), start),
+            ("out", end)
+        );
+        let second = term.state.marks[1].clone();
+        let row = term.state.grid_row_of(second.row);
+        assert!(grid_row_text(&term, row).starts_with("$ a-long"));
+        term.resize(40, 6);
+        let first = term.state.marks[0].clone();
+        assert!(grid_row_text(&term, term.state.grid_row_of(first.row)).starts_with("$ one"));
+    }
+
+    #[test]
+    fn bell_notifications_progress_and_clipboard_are_queued_for_the_host() {
+        let mut term = Terminal::new(20, 3);
+        term.process(b"\x07\x07a\x07");
+        term.process(b"\x1b]9;Build done\x07");
+        term.process(b"\x1b]777;notify;Title;Body;with semi\x07");
+        term.process(b"\x1b]9;4;1;42\x07");
+        assert_eq!(
+            term.state.progress,
+            Some(Progress {
+                kind: ProgressKind::Normal,
+                percent: 42
+            })
+        );
+        term.process(b"\x1b]9;4;3\x07");
+        assert_eq!(
+            term.state.progress,
+            Some(Progress {
+                kind: ProgressKind::Indeterminate,
+                percent: 0
+            })
+        );
+        term.process(b"\x1b]9;4;0\x07");
+        assert_eq!(term.state.progress, None);
+        term.process(b"\x1b]52;c;aGVsbG8gd29ybGQ=\x07");
+        let events = term.state.take_events();
+        assert_eq!(
+            events,
+            vec![
+                TerminalEvent::Bell,
+                TerminalEvent::Notify {
+                    title: String::new(),
+                    body: "Build done".into()
+                },
+                TerminalEvent::Notify {
+                    title: "Title".into(),
+                    body: "Body;with semi".into()
+                },
+                TerminalEvent::ClipboardWrite("hello world".into()),
+            ]
+        );
+        assert!(term.state.take_events().is_empty());
+    }
+
+    #[test]
+    fn large_clipboard_writes_survive_the_parser_and_oversized_ones_are_reported() {
+        let mut term = Terminal::new(20, 3);
+        let payload = "x".repeat(60_000);
+        let encoded = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode(&payload)
+        };
+        term.process(format!("\x1b]52;c;{encoded}\x07").as_bytes());
+        assert_eq!(
+            term.state.take_events(),
+            vec![TerminalEvent::ClipboardWrite(payload)]
+        );
+        let huge = "A".repeat(OSC_RAW_SIZE + 10);
+        term.process(format!("\x1b]52;c;{huge}\x07").as_bytes());
+        assert_eq!(
+            term.state.take_events(),
+            vec![TerminalEvent::ClipboardTooLarge]
+        );
+    }
+
+    #[test]
+    fn colour_queries_report_the_default_palette_with_the_matching_terminator() {
+        let mut term = Terminal::new(20, 3);
+        term.process(b"\x1b]11;?\x07\x1b]10;?\x1b\\");
+        assert_eq!(
+            term.state.pending_responses,
+            vec![
+                b"\x1b]11;rgb:1a1a/1a1a/1a1a\x07".to_vec(),
+                b"\x1b]10;rgb:c8c8/c8c8/c8c8\x1b\\".to_vec(),
+            ]
+        );
+    }
+
+    #[test]
+    fn synchronized_snapshots_keep_visible_marks() {
+        let mut term = Terminal::new(10, 3);
+        term.process(format!("{MARK_A}$ x\x1b[?2026h").as_bytes());
+        term.process(b"\r\nchanged");
+        assert_eq!(term.display_state().visible_marks(3).len(), 1);
     }
 
     #[test]
@@ -3609,6 +4451,66 @@ mod tests {
         let mut t = t(80, 24);
         t.process(b"\x1b]7;file://localhost/home/user/repos\x07");
         assert_eq!(t.state.current_dir, "/home/user/repos");
+    }
+
+    #[test]
+    fn rep_repeats_the_last_character_with_wrapping_and_a_cap() {
+        let mut t = t(4, 2);
+        t.process(b"\x1b[31mab\x1b[3b");
+        assert_eq!(row_text(&t.state.grid[0]), "abbb");
+        assert_eq!(row_text(&t.state.grid[1]), "b");
+        t.process(b"\x1bc\x1b[5b\x1b[Hz\x1b[65535b");
+        assert_eq!(row_text(&t.state.grid[0]), "zzzz");
+    }
+
+    #[test]
+    fn dec_line_drawing_maps_only_while_selected() {
+        let mut t = t(20, 2);
+        t.process(b"q\x1b(0lqk\x1b(Bq\x1b)0\x0ex\x0fx");
+        assert_eq!(row_text(&t.state.grid[0]), "q┌─┐q│x");
+        t.process(b"\r\x1b7\x1b(0\x1b8q\x1b#8");
+        assert_eq!(ch(&t, 0, 0), 'q');
+        assert_eq!(t.state.cursor_col, 1, "ESC # 8 is not a cursor restore");
+    }
+
+    #[test]
+    fn tab_stops_move_both_ways_and_can_be_changed() {
+        let mut t = t(20, 2);
+        t.process(b"\x1b[2I");
+        assert_eq!(t.state.cursor_col, 16);
+        t.process(b"\x1b[Z");
+        assert_eq!(t.state.cursor_col, 8);
+        t.process(b"\x1b[g\x1b[4G\x1bH\r\t");
+        assert_eq!(t.state.cursor_col, 3);
+        t.process(b"\t");
+        assert_eq!(t.state.cursor_col, 16);
+        t.process(b"\x1b[3g\r\t");
+        assert_eq!(t.state.cursor_col, 19);
+        t.process(b"\x1b[99Z");
+        assert_eq!(t.state.cursor_col, 0);
+    }
+
+    #[test]
+    fn recent_commands_survive_clearing_and_skip_private_ones() {
+        let mut t = t(20, 4);
+        t.process(b"\x1b]133;C;ls\x07\x1b]133;D;0\x07\x1b]133;C;make\x07\x1b]133;D;0\x07");
+        t.process(b"\x1b]133;C; export TOKEN=x\x07\x1b]133;D;0\x07\x1b]133;C;ls\x07");
+        t.process(b"\x1b[H\x1b[2J\x1b[3J\x1bc");
+        assert_eq!(t.state.recent_commands, ["make", "ls"]);
+    }
+
+    #[test]
+    fn shell_hooks_round_trip_multi_line_commands() {
+        let mut term = Terminal::new(40, 5);
+        term.process("\x1b]9002;3;a\u{2028}b;c\x1b\\".as_bytes());
+        assert_eq!(term.state.input_buffer, "a\nb;c");
+        term.process("\x1b]133;A\x07\x1b]133;C;for i in 1\u{2028}do x\u{2028}done\x07".as_bytes());
+        assert_eq!(term.state.marks[0].command, "for i in 1\ndo x\ndone");
+        term.process(b"\x1b]133;D;0\x07");
+        assert!(matches!(
+            &term.state.events[..],
+            [TerminalEvent::CommandFinished { command, .. }] if command == "for i in 1 do x done"
+        ));
     }
 
     #[test]

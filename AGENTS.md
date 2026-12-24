@@ -44,6 +44,17 @@ src/
   main.rs           winit event loop, wgpu surface init, PTY spawn per tab, keyboard routing,
                     tabs (Vec<Tab>), clipboard (pbcopy/pbpaste/OSC52), URL detection,
                     ghost text (zsh_history), ZDOTDIR shell injection, mouse handling
+  winui.rs          window-level UI wiring: modals (palette/history/hints/menu/paste confirm),
+                    mouse + trackpad gestures, overlay building, run_action, terminal-event handling
+  layout.rs         pure N-pane split tree (geometry, focus, resize, swap, zoom, session nodes)
+  selection.rs      grid-coordinate selections, click granularity, block mode, text extraction
+  keymap.rs         Action catalog, chord parsing, default bindings + preferences overrides
+  paste.rs          paste sanitising/confirmation policy, dropped-path quoting
+  semantic.rs       OSC 133 prompt/command marks (rows are absolute: lines_scrolled + row)
+  shell.rs          zsh hook script generation (marks, cwd, ZLE buffer; newlines sent as U+2028, `;` as U+2029)
+  textscan.rs       word/URL/path/`path:line:col` scanning; hints.rs quick-select; links.rs openers
+  notify.rs         notification policy and injection-safe osascript invocation
+  picker.rs, ui.rs, scrollbar.rs, viewdata.rs   pure overlay/picker/scrollbar/mark view models
   bin/tcat.rs       standalone syntax-highlighting cat (syntect, base16-ocean.dark)
   bin/tdiff.rs      unified diff processor; used as GIT_PAGER
   bin/tjson.rs      JSON prettifier; filter mode (stdin) and PTY mode (spawns command)
@@ -99,16 +110,35 @@ Implement in `TerminalState`'s `Perform` methods in `src/terminal.rs`:
 - OSC sequences → `fn osc_dispatch` — params are `&[&[u8]]`
 - ESC sequences → `fn esc_dispatch`
 
+Because `TERM=xterm-256color` promises them, REP, CBT/CHT, HTS/TBC tab stops and DEC
+line drawing are implemented; check `infocmp xterm-256color` before dropping one.
+
 To send a response back to the PTY (e.g. cursor position report, OSC 52 reply), push to `self.pending_responses`; `main.rs` drains and writes them after each `process()` call.
 
 ## Tabs and panes
 
 Native macOS tabs are windows in `App.windows: HashMap<WindowId, TerminalWindow>`.
-Each window owns one or two `Pane` instances and an optional split direction.
+Each window owns up to 12 `Pane` instances arranged by a `layout::Layout` tree
+(`TerminalWindow.panes` is kept in layout reading order so rect index == pane index;
+zoomed-away panes get zero rects). Interaction logic lives in `winui.rs`; keep new
+behaviour in pure modules with tests and only wire it there. Key chords go through
+`keymap::Keymap` (`KeyAction::Do(Action)`), never hard-coded in `handle_key`.
 Each pane owns its terminal, bounded PTY output/input queues, child process,
 selection, search state, label and optional tmux session name. Removing a pane
 must resize the remaining terminal **and** PTY. Native tab labels reflect pane
 names and unread activity; session saves retain layout, CWD, labels and tmux IDs.
+
+## Safety contracts for the interaction layer
+
+- All pasted/dropped text goes through `paste::sanitize`; never write raw clipboard
+  data to a PTY. Only http(s) URLs are opened; paths open via `open -t`/`open -R`
+  and are never executed. Editor templates and `osascript` take argv items, not
+  shell strings.
+- Selection coordinates are grid rows (negative = scrollback); shift them with
+  `Selection::scrolled` when output scrolls.
+- New static pane visuals must be added to the renderer's `StaticPaneKey`.
+- Native gestures (pinch, double-tap, rotation, drag-and-drop, notifications) are
+  compile-checked on Linux only: `cargo check --locked --target aarch64-apple-darwin --all-targets`.
 
 ## Scrollback
 

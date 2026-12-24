@@ -1,8 +1,10 @@
 #[cfg(target_os = "macos")]
 mod platform;
+mod winui;
 use term::{
-    clipboard, command_suggest, completion, config, input, preferences, pty_input, renderer,
-    search, session, terminal, updater,
+    clipboard, command_suggest, completion, config, input, keymap, layout, notify, paste, picker,
+    preferences, pty_input, renderer, scrollbar, search, selection, semantic, session,
+    shell::setup_shell_env, terminal, textscan, ui, updater,
 };
 
 use std::collections::HashMap;
@@ -13,13 +15,14 @@ use std::time::{Duration, Instant};
 
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
 use completion::Engine;
 use config::{BackgroundAppearance, FONT_SIZE_PT, WINDOW_HEIGHT, WINDOW_WIDTH};
+use keymap::Action;
 use renderer::{PaneView, Renderer, RendererShared};
 use terminal::Terminal;
 use updater::UpdateCheck;
@@ -91,13 +94,7 @@ impl PtyOutput {
     }
 }
 
-// ── Split direction ───────────────────────────────────────────────────────────
-
-#[derive(Clone, Copy, PartialEq)]
-enum SplitDir {
-    Vertical,
-    Horizontal,
-}
+use layout::SplitDir;
 
 fn terminal_window_attributes(saved: Option<&session::SavedWindow>) -> WindowAttributes {
     let mut attrs = WindowAttributes::default()
@@ -123,41 +120,7 @@ fn terminal_window_attributes(saved: Option<&session::SavedWindow>) -> WindowAtt
     attrs
 }
 
-// ── Selection ─────────────────────────────────────────────────────────────────
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Selection {
-    // grid_row = visual_row as i64 - viewport_offset as i64.
-    // Negative = rows in scrollback above the live grid; 0 = top of live grid.
-    // Stable across viewport changes: scrolling shifts visual_row and viewport_offset
-    // by the same amount, so grid_row for a given cell never changes.
-    start: (i64, usize), // (grid_row, col)
-    end: (i64, usize),
-}
-
-impl Selection {
-    /// Returns (r0, c0, r1, c1) with r0≤r1 (and c0≤c1 when r0==r1), in grid_row space.
-    fn normalized(self) -> (i64, usize, i64, usize) {
-        let (r0, c0) = self.start;
-        let (r1, c1) = self.end;
-        if r0 < r1 || (r0 == r1 && c0 <= c1) {
-            (r0, c0, r1, c1)
-        } else {
-            (r1, c1, r0, c0)
-        }
-    }
-
-    /// Convert to viewport-relative row range for rendering.
-    /// `viewport_offset` is the current scroll position.
-    /// Returns (r0, c0, r1, c1) in visual (viewport) row coordinates.
-    fn to_viewport(self, viewport_offset: usize) -> (usize, usize, usize, usize) {
-        let vo = viewport_offset as i64;
-        let (gr0, c0, gr1, c1) = self.normalized();
-        let r0 = (gr0 + vo).max(0) as usize;
-        let r1 = (gr1 + vo).max(0) as usize;
-        (r0, c0, r1, c1)
-    }
-}
+use selection::Selection;
 
 // ── Pane ──────────────────────────────────────────────────────────────────────
 
@@ -172,8 +135,11 @@ struct Pane {
     shell_pid: Option<u32>,
     tmux_session: Option<String>,
     clipboard_access: clipboard::Access,
+    notify_limit: notify::Limiter,
     label: Option<String>,
     activity: bool,
+    /// When the PTY last changed size: the redraw it causes is not news.
+    resized_at: Instant,
     search: search::Search,
     pty_output: Arc<PtyOutput>,
     pty_scratch: Vec<u8>,
@@ -188,6 +154,9 @@ struct Pane {
     url_cache_viewport_offset: usize,
     url_cache_dims: (usize, usize),
 }
+
+/// Output this soon after a resize is taken for the program redrawing itself.
+const RESIZE_REDRAW: Duration = Duration::from_millis(400);
 
 impl Pane {
     fn is_busy(&self) -> bool {
@@ -510,17 +479,6 @@ fn should_open_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
 
-fn wrap_bracketed_paste(payload: &[u8], bracketed: bool) -> Vec<u8> {
-    if !bracketed {
-        return payload.to_vec();
-    }
-    let mut out = Vec::with_capacity(payload.len() + 12);
-    out.extend_from_slice(b"\x1b[200~");
-    out.extend_from_slice(payload);
-    out.extend_from_slice(b"\x1b[201~");
-    out
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum MouseWheelAction {
     None,
@@ -583,6 +541,25 @@ fn mouse_wheel_lines(delta: &MouseScrollDelta, cell_height: usize, scroll_frac: 
     }
 }
 
+fn wheel_reports(
+    state: &terminal::TerminalState,
+    button: u32,
+    count: usize,
+    (row, col): (usize, usize),
+) -> Vec<Vec<u8>> {
+    let col1 = col + 1;
+    let row1 = row + 1;
+    let seq = if state.mouse_sgr {
+        format!("\x1b[<{button};{col1};{row1}M").into_bytes()
+    } else {
+        let cb = (32 + button).min(255) as u8;
+        let cx = (32 + col1).min(255) as u8;
+        let cy = (32 + row1).min(255) as u8;
+        vec![0x1b, b'[', b'M', cb, cx, cy]
+    };
+    std::iter::repeat_n(seq, count).collect()
+}
+
 fn mouse_wheel_action(
     state: &terminal::TerminalState,
     lines: i32,
@@ -593,23 +570,16 @@ fn mouse_wheel_action(
     }
 
     if state.mouse_tracking {
-        let (row, col) = match cell {
-            Some(cell) => cell,
-            None => return MouseWheelAction::None,
+        let Some(cell) = cell else {
+            return MouseWheelAction::None;
         };
-        let count = lines.unsigned_abs() as usize;
         let button = if lines > 0 { 64u32 } else { 65u32 };
-        let col1 = col + 1;
-        let row1 = row + 1;
-        let seq = if state.mouse_sgr {
-            format!("\x1b[<{button};{col1};{row1}M").into_bytes()
-        } else {
-            let cb = (32 + button).min(255) as u8;
-            let cx = (32 + col1).min(255) as u8;
-            let cy = (32 + row1).min(255) as u8;
-            vec![0x1b, b'[', b'M', cb, cx, cy]
-        };
-        return MouseWheelAction::PtyWrites(std::iter::repeat_n(seq, count).collect());
+        return MouseWheelAction::PtyWrites(wheel_reports(
+            state,
+            button,
+            lines.unsigned_abs() as usize,
+            cell,
+        ));
     }
 
     if state.is_alt_screen() {
@@ -625,6 +595,44 @@ fn mouse_wheel_action(
     }
 
     MouseWheelAction::LocalViewport(lines)
+}
+
+/// Horizontal trackpad scrolling in whole cells (positive = content moves right).
+fn mouse_wheel_cols(delta: &MouseScrollDelta, cell_width: usize, scroll_frac: &mut f64) -> i32 {
+    match delta {
+        MouseScrollDelta::LineDelta(x, _) => {
+            *scroll_frac = 0.0;
+            (x * 3.0) as i32
+        }
+        MouseScrollDelta::PixelDelta(pos) => {
+            *scroll_frac += pos.x / cell_width.max(1) as f64;
+            let whole = scroll_frac.trunc() as i32;
+            *scroll_frac -= whole as f64;
+            whole
+        }
+    }
+}
+
+/// Wheel-left (66) / wheel-right (67) reports for programs that track the
+/// mouse; local scrolling has no horizontal direction.
+fn mouse_horizontal_action(
+    state: &terminal::TerminalState,
+    columns: i32,
+    cell: Option<(usize, usize)>,
+) -> MouseWheelAction {
+    if columns == 0 || !state.mouse_tracking {
+        return MouseWheelAction::None;
+    }
+    let Some(cell) = cell else {
+        return MouseWheelAction::None;
+    };
+    let button = if columns > 0 { 66u32 } else { 67u32 };
+    MouseWheelAction::PtyWrites(wheel_reports(
+        state,
+        button,
+        columns.unsigned_abs() as usize,
+        cell,
+    ))
 }
 
 fn update_cursor_blink(
@@ -716,9 +724,10 @@ struct TerminalWindow {
     surface_config: wgpu::SurfaceConfiguration,
     renderer: Renderer,
 
+    /// Always in layout (reading) order; see `sync_pane_order`.
     panes: Vec<Pane>,
     active_pane: usize,
-    split: Option<SplitDir>,
+    layout: layout::Layout,
 
     modifiers: ModifiersState,
     cursor_pos: (f64, f64),
@@ -727,12 +736,41 @@ struct TerminalWindow {
     prompt: Option<Prompt>,
 
     // Selection drag state (mirrors old App fields, now per-window)
-    sel_anchor: Option<(i64, usize)>,
+    sel_anchor: Option<selection::Pos>,
+    /// Pane id and grid cell of the last plain click, for Shift+click.
+    last_click: Option<(u64, selection::Pos)>,
     selecting: bool,
     sel_scroll: i32,
+    sel_granularity: selection::Granularity,
+    sel_block: bool,
+    /// Cell of an Alt+press that may turn out to be a plain click (move cursor).
+    alt_click: Option<(u64, usize, usize)>,
+    clicks: selection::ClickTracker,
+
+    // Transient UI (see winui.rs)
+    modal: Option<winui::Modal>,
+    modal_geometry: Option<ui::ListGeometry>,
+    toasts: picker::Toasts,
+    hover_link: Option<winui::HoverLink>,
+    scrollbar_drag: Option<winui::ScrollbarDrag>,
+    scrollbar_hover: Option<usize>,
+    divider_drag: Option<layout::DividerId>,
+    divider_hover: Option<layout::DividerId>,
+    bell_flash_until: Option<Instant>,
+    /// Files being dragged over the window.
+    drop_hover: usize,
+    pinch: f32,
+    rotation: f32,
+    focused: bool,
+    broadcast: bool,
+    always_on_top: bool,
+    opts: winui::WindowOptions,
+    last_search_refresh: Instant,
 
     // Accumulated sub-line scroll from smooth touchpad events
     scroll_frac: f64,
+    scroll_frac_x: f64,
+    last_label_tick: Instant,
 
     // Cursor blink
     cursor_visible: bool,
@@ -746,51 +784,156 @@ enum Prompt {
 }
 
 impl TerminalWindow {
+    fn new(
+        window: Arc<Window>,
+        surface: wgpu::Surface<'static>,
+        surface_config: wgpu::SurfaceConfiguration,
+        renderer: Renderer,
+        first_pane: Pane,
+        content_top_inset: f32,
+        opts: winui::WindowOptions,
+    ) -> Self {
+        let first_id = first_pane.id;
+        Self {
+            window,
+            surface,
+            surface_config,
+            renderer,
+            panes: vec![first_pane],
+            active_pane: 0,
+            layout: layout::Layout::new(first_id),
+            modifiers: ModifiersState::empty(),
+            cursor_pos: (-1., -1.),
+            pressed_mouse: None,
+            ime_preedit: String::new(),
+            prompt: None,
+            sel_anchor: None,
+            last_click: None,
+            selecting: false,
+            sel_scroll: 0,
+            sel_granularity: selection::Granularity::Cell,
+            sel_block: false,
+            alt_click: None,
+            clicks: selection::ClickTracker::default(),
+            modal: None,
+            modal_geometry: None,
+            toasts: picker::Toasts::new(),
+            hover_link: None,
+            scrollbar_drag: None,
+            scrollbar_hover: None,
+            divider_drag: None,
+            divider_hover: None,
+            bell_flash_until: None,
+            drop_hover: 0,
+            pinch: 0.0,
+            rotation: 0.0,
+            focused: true,
+            broadcast: false,
+            always_on_top: false,
+            opts,
+            last_search_refresh: Instant::now(),
+            scroll_frac: 0.0,
+            scroll_frac_x: 0.0,
+            last_label_tick: Instant::now(),
+            cursor_visible: true,
+            last_blink: Instant::now(),
+            content_top_inset,
+        }
+    }
+
+    fn content_area(&self) -> layout::Rect {
+        let sz = self.window.inner_size();
+        let top = self.content_top_inset.min(sz.height as f32);
+        layout::Rect::new(0., top, sz.width as f32, sz.height as f32 - top)
+    }
+
+    /// Frames aligned with `self.panes`; panes hidden by zoom are all zeros.
+    fn pane_frames(&self) -> Vec<(f32, f32, f32, f32)> {
+        let frames = self.layout.frames(self.content_area());
+        self.panes
+            .iter()
+            .map(|pane| {
+                frames
+                    .iter()
+                    .find(|(id, _)| *id == pane.id)
+                    .and_then(|(_, rect)| *rect)
+                    .map_or((0., 0., 0., 0.), |r| (r.x, r.y, r.w, r.h))
+            })
+            .collect()
+    }
+
     fn pane_rects(&self) -> Vec<(f32, f32, f32, f32)> {
         let header = self.renderer.cell_height as f32;
         self.pane_frames()
             .into_iter()
-            .map(|(x, y, w, h)| (x, y + header, w, (h - header).max(1.)))
+            .map(|(x, y, w, h)| {
+                if w <= 0. || h <= 0. {
+                    (0., 0., 0., 0.)
+                } else {
+                    (x, y + header, w, (h - header).max(1.))
+                }
+            })
             .collect()
     }
 
-    fn pane_frames(&self) -> Vec<(f32, f32, f32, f32)> {
-        let sz = self.window.inner_size();
-        let w = sz.width as f32;
-        let top = self.content_top_inset.min(sz.height as f32);
-        let h = sz.height as f32 - top;
-        match (self.panes.len(), &self.split) {
-            (2, Some(SplitDir::Vertical)) => {
-                let half = (w / 2.).floor();
-                vec![(0., top, half - 1., h), (half + 1., top, w - half - 1., h)]
-            }
-            (2, Some(SplitDir::Horizontal)) => {
-                let half = (h / 2.).floor();
-                vec![
-                    (0., top, w, half - 1.),
-                    (0., top + half + 1., w, h - half - 1.),
-                ]
-            }
-            _ => vec![(0., top, w, h)],
+    fn dividers(&self) -> Vec<layout::Divider> {
+        if self.layout.zoomed().is_some() {
+            return Vec::new();
         }
+        self.layout.dividers(self.content_area())
     }
 
     fn divider_rects(&self) -> Vec<(f32, f32, f32, f32)> {
-        let sz = self.window.inner_size();
-        let w = sz.width as f32;
-        let top = self.content_top_inset.min(sz.height as f32);
-        let h = sz.height as f32 - top;
-        match (self.panes.len(), &self.split) {
-            (2, Some(SplitDir::Vertical)) => {
-                let half = (w / 2.).floor();
-                vec![(half - 1., top, 2., h)]
+        self.dividers()
+            .into_iter()
+            .map(|d| (d.rect.x, d.rect.y, d.rect.w, d.rect.h))
+            .collect()
+    }
+
+    /// Re-order `panes` to match the layout tree, keeping the same pane active.
+    fn sync_pane_order(&mut self) {
+        let active_id = self.panes.get(self.active_pane).map(|p| p.id);
+        let order = self.layout.panes();
+        self.panes.sort_by_key(|pane| {
+            order
+                .iter()
+                .position(|id| *id == pane.id)
+                .unwrap_or(usize::MAX)
+        });
+        self.active_pane = active_id
+            .and_then(|id| self.panes.iter().position(|p| p.id == id))
+            .unwrap_or(0);
+    }
+
+    /// Fit every visible pane's terminal and PTY to its frame.
+    fn resize_panes(&mut self) {
+        let rects = self.pane_rects();
+        let cw = self.renderer.cell_width;
+        let ch = self.renderer.cell_height;
+        let size = self.window.inner_size();
+        for (pane, &(_, _, pw, ph)) in self.panes.iter_mut().zip(&rects) {
+            if pw <= 0. || ph <= 0. {
+                continue;
             }
-            (2, Some(SplitDir::Horizontal)) => {
-                let half = (h / 2.).floor();
-                vec![(0., top + half - 1., w, 2.)]
+            let cols = (pw as usize / cw).max(1);
+            let rows = (ph as usize / ch).max(1);
+            if (cols, rows) == (pane.terminal.state.cols, pane.terminal.state.rows) {
+                continue;
             }
-            _ => vec![],
+            pane.selection = None;
+            pane.terminal.resize(cols, rows);
+            pane.resized_at = Instant::now();
+            let _ = pane.pty_master.resize(PtySize {
+                rows: rows as u16,
+                cols: cols as u16,
+                pixel_width: size.width as u16,
+                pixel_height: size.height as u16,
+            });
         }
+    }
+
+    fn pane_index(&self, id: u64) -> Option<usize> {
+        self.panes.iter().position(|pane| pane.id == id)
     }
 
     fn active(&self) -> &Pane {
@@ -817,7 +960,14 @@ impl TerminalWindow {
         self.window.request_redraw();
     }
 
+    /// Keyboard-style input: the active pane, or every pane while broadcasting.
     fn pty_write(&mut self, data: &[u8]) {
+        if self.broadcast {
+            for pane in &mut self.panes {
+                pane.write(data);
+            }
+            return;
+        }
         let idx = self.active_pane.min(self.panes.len().saturating_sub(1));
         self.panes[idx].write(data);
     }
@@ -832,7 +982,16 @@ impl TerminalWindow {
         let cur = self.active().terminal.state.input_cursor;
         let ghost = self.panes[self.active_pane]
             .engine
-            .ghost(&buf, cur >= buf.chars().count())
+            .ghost(
+                self.panes[self.active_pane]
+                    .terminal
+                    .state
+                    .recent_commands
+                    .iter()
+                    .rev(),
+                &buf,
+                cur >= buf.chars().count(),
+            )
             .map(|s| s.to_string());
         self.panes[self.active_pane].ghost_text = ghost;
     }
@@ -871,13 +1030,10 @@ impl TerminalWindow {
 
     fn selection_text(&self) -> String {
         let pane = &self.panes[self.active_pane];
-        let sel = match pane.selection {
-            Some(s) => s,
-            None => return String::new(),
-        };
-        let state = pane.terminal.display_state();
-        let (r0, c0, r1, c1) = sel.to_viewport(state.viewport_offset);
-        selection_text_for_range(state, (r0, c0, r1, c1))
+        match &pane.selection {
+            Some(sel) => selection::text(pane.terminal.display_state(), sel),
+            None => String::new(),
+        }
     }
 
     /// Convert pixel coordinate to (pane_idx, row, col). Returns None if out of bounds.
@@ -916,88 +1072,7 @@ impl TerminalWindow {
     }
 
     fn update_cursor_icon(&mut self) {
-        let icon = if self.modifiers.super_key() {
-            let is_clickable = self
-                .pixel_to_pane_cell(self.cursor_pos.0, self.cursor_pos.1)
-                .map(|(pi, row, col)| {
-                    // OSC 8 hyperlink first — apps (e.g. copilot-cli, gh)
-                    // opt into these explicitly, so treat the whole cell run
-                    // as clickable regardless of visible text.
-                    let osc8 = self.panes[pi]
-                        .terminal
-                        .display_state()
-                        .visual_cell(row, col)
-                        .link_id
-                        != 0;
-                    if osc8 {
-                        return true;
-                    }
-                    // Fall back to the auto-detected http/https URL scanner.
-                    let rects = self.pane_rects();
-                    let (_, _, pw, ph) = rects.get(pi).copied().unwrap_or((0., 0., 0., 0.));
-                    let vis_cols = (pw as usize / self.renderer.cell_width).max(1);
-                    let vis_rows = (ph as usize / self.renderer.cell_height).max(1);
-                    self.panes[pi]
-                        .urls_cached(vis_rows, vis_cols)
-                        .iter()
-                        .any(|(r, c0, c1, _)| *r == row && col >= *c0 && col < *c1)
-                })
-                .unwrap_or(false);
-            if is_clickable {
-                CursorIcon::Pointer
-            } else {
-                CursorIcon::Default
-            }
-        } else {
-            CursorIcon::Default
-        };
-        self.window.set_cursor(icon);
-    }
-
-    fn do_paste(&mut self) {
-        if self.prompt.is_some() {
-            #[cfg(target_os = "macos")]
-            let text = platform::clipboard_text().unwrap_or_default();
-            #[cfg(not(target_os = "macos"))]
-            let text = paste_from_clipboard();
-            self.change_prompt_text(Some(&text), false);
-            return;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            if let Some(png) = platform::clipboard_png() {
-                let path = std::env::temp_dir().join(format!(
-                    "term_paste_{}.png",
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis())
-                        .unwrap_or(0)
-                ));
-                if std::fs::write(&path, &png).is_ok() {
-                    let path_str = path.to_string_lossy().to_string();
-                    let bracketed = self.active().terminal.state.bracketed_paste;
-                    let payload = wrap_bracketed_paste(path_str.as_bytes(), bracketed);
-                    self.pty_write(&payload);
-                }
-                return;
-            }
-            if let Some(text) = platform::clipboard_text()
-                && !text.is_empty()
-            {
-                let bracketed = self.active().terminal.state.bracketed_paste;
-                let payload = wrap_bracketed_paste(text.as_bytes(), bracketed);
-                self.pty_write(&payload);
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let text = paste_from_clipboard();
-            if !text.is_empty() {
-                let bracketed = self.active().terminal.state.bracketed_paste;
-                let payload = wrap_bracketed_paste(text.as_bytes(), bracketed);
-                self.pty_write(&payload);
-            }
-        }
+        self.refresh_hover();
     }
 
     fn maybe_bootstrap_resize(&mut self) {
@@ -1021,6 +1096,9 @@ impl TerminalWindow {
                     .get(i)
                     .copied()
                     .unwrap_or((0.0, 0.0, size.width as f32, size.height as f32));
+            if pw <= 0. || ph <= 0. {
+                return false;
+            }
             let desired = ((pw as usize / cw).max(1), (ph as usize / ch).max(1));
             let current = (pane.terminal.state.cols, pane.terminal.state.rows);
             should_bootstrap_resize(current, desired)
@@ -1039,6 +1117,12 @@ impl TerminalWindow {
         if w == 0 || h == 0 {
             return;
         }
+        let now = Instant::now();
+        self.toasts.prune(now);
+        if self.bell_flash_until.is_some_and(|until| until <= now) {
+            self.bell_flash_until = None;
+        }
+        self.refresh_stale_search(now);
 
         let rects = self.pane_rects();
         let dividers = self.divider_rects();
@@ -1047,18 +1131,22 @@ impl TerminalWindow {
         let mods_super = self.modifiers.super_key();
 
         // Build URL underlines per pane (uses cached scan when content unchanged)
+        let hovered_link = self.hover_link.clone();
         let url_ulines: Vec<Vec<(usize, usize, usize)>> = {
             let mut result = Vec::with_capacity(self.panes.len());
             for i in 0..self.panes.len() {
-                if i < rects.len() && mods_super {
+                if i < rects.len() && rects[i].2 > 0. && mods_super {
                     let (_, _, pw, ph) = rects[i];
                     let vis_rows = (ph as usize / ch).max(1);
                     let vis_cols = (pw as usize / cw).max(1);
-                    let spans = self.panes[i]
+                    let mut spans: Vec<(usize, usize, usize)> = self.panes[i]
                         .urls_cached(vis_rows, vis_cols)
                         .iter()
                         .map(|(r, c0, c1, _)| (*r, *c0, *c1))
                         .collect();
+                    if let Some(link) = hovered_link.as_ref().filter(|link| link.pane == i) {
+                        spans.extend(&link.spans);
+                    }
                     result.push(spans);
                 } else {
                     result.push(vec![]);
@@ -1067,70 +1155,94 @@ impl TerminalWindow {
             result
         };
 
-        let labels: Vec<String> = self
+        let labels: Vec<String> = (0..self.panes.len())
+            .map(|i| self.pane_label(i, now))
+            .collect();
+
+        let vis_rows_of = |i: usize, state: &terminal::TerminalState| {
+            ((rects[i].3 / ch as f32) as usize).min(state.rows)
+        };
+        let marks: Vec<Vec<renderer::MarkView>> = self
             .panes
             .iter()
             .enumerate()
             .map(|(i, pane)| {
-                if let Some(error) = &pane.input_error {
-                    return format!("Input not sent: {error}");
+                let state = pane.terminal.display_state();
+                if self.opts.prompt_marks && rects[i].2 > 0. {
+                    term::viewdata::mark_views(state, vis_rows_of(i, state))
+                } else {
+                    Vec::new()
                 }
-                if i == self.active_pane
-                    && let Some(prompt) = &self.prompt
-                {
-                    return match prompt {
-                        Prompt::Find(text) => format!(
-                            "Find: {text} | {}/{}",
-                            if pane.search.matches.is_empty() {
-                                0
-                            } else {
-                                pane.search.index + 1
-                            },
-                            pane.search.matches.len()
-                        ),
-                        Prompt::Rename(text) => {
-                            format!("Name: {text} | Enter to save, Esc to cancel")
-                        }
-                    };
-                }
-                format!(
-                    "{}{}{}{}",
-                    if i == self.active_pane { "› " } else { "  " },
-                    if pane.activity { "• " } else { "" },
-                    pane.title(),
-                    if pane.terminal.state.is_scrolled_back() {
-                        "  [history · click here for live]"
-                    } else {
-                        ""
-                    }
-                )
             })
             .collect();
+        let highlights: Vec<Vec<renderer::Highlight>> = self
+            .panes
+            .iter()
+            .enumerate()
+            .map(|(i, pane)| {
+                let state = pane.terminal.display_state();
+                if rects[i].2 > 0. && !pane.search.matches.is_empty() {
+                    term::viewdata::search_highlights(
+                        &pane.search,
+                        state.viewport_offset,
+                        vis_rows_of(i, state),
+                        state.cols,
+                    )
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        let ticks: Vec<Vec<renderer::ScrollTick>> = self
+            .panes
+            .iter()
+            .enumerate()
+            .map(|(i, pane)| {
+                if rects[i].2 > 0. && !pane.terminal.display_state().is_alt_screen() {
+                    term::viewdata::scroll_ticks(pane.terminal.display_state(), &pane.search)
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+
+        let overlay = self.build_overlay(now);
+
         // Build PaneView slice
         let mut pane_views: Vec<PaneView<'_>> = Vec::new();
         for (i, pane) in self.panes.iter().enumerate() {
-            if i >= rects.len() {
-                break;
+            if i >= rects.len() || rects[i].2 <= 0. {
+                continue;
             }
             let (ox, oy, pw, ph) = rects[i];
             let state = pane.terminal.display_state();
-            let sel = pane.selection.map(|s| s.to_viewport(state.viewport_offset));
+            let focused_pane = i == self.active_pane && self.focused;
+            let vis_rows = vis_rows_of(i, state);
             pane_views.push(PaneView {
                 x: ox,
                 y: oy,
                 width: pw,
                 height: ph,
                 state,
-                show_cursor: (i == self.active_pane)
-                    && (self.cursor_visible || !state.cursor_blinks()),
+                show_cursor: focused_pane && (self.cursor_visible || !state.cursor_blinks()),
+                hollow_cursor: !focused_pane,
                 ghost: if i == self.active_pane && !self.ime_preedit.is_empty() {
                     Some(self.ime_preedit.as_str())
                 } else {
                     pane.ghost_text.as_deref()
                 },
-                selection: sel,
+                selection: pane
+                    .selection
+                    .and_then(|sel| sel.to_view(state.viewport_offset, vis_rows)),
                 url_underlines: &url_ulines[i],
                 label: Some(&labels[i]),
+                highlights: &highlights[i],
+                marks: &marks[i],
+                ticks: &ticks[i],
+                scrollbar_active: self.scrollbar_hover == Some(i)
+                    || self
+                        .scrollbar_drag
+                        .is_some_and(|drag| drag.pane_id == pane.id),
             });
         }
 
@@ -1159,7 +1271,8 @@ impl TerminalWindow {
         let view = output
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        self.renderer.render(&view, w, h, &pane_views, &dividers);
+        self.renderer
+            .render(&view, w, h, &pane_views, &dividers, &overlay);
         output.present();
     }
 
@@ -1170,46 +1283,25 @@ impl TerminalWindow {
         self.surface_config.height = height.max(1);
         self.surface
             .configure(&self.renderer.device, &self.surface_config);
-
-        let rects = self.pane_rects();
-        let cw = self.renderer.cell_width;
-        let ch = self.renderer.cell_height;
-        for (i, pane) in self.panes.iter_mut().enumerate() {
-            pane.selection = None;
-            let (_, _, pw, ph) = if i < rects.len() {
-                rects[i]
-            } else {
-                (0., 0., width as f32, height as f32)
-            };
-            let cols = (pw as usize / cw).max(1);
-            let rows = (ph as usize / ch).max(1);
-            pane.terminal.resize(cols, rows);
-            let _ = pane.pty_master.resize(PtySize {
-                rows: rows as u16,
-                cols: cols as u16,
-                pixel_width: width as u16,
-                pixel_height: height as u16,
-            });
-        }
+        self.resize_panes();
     }
 
     fn refresh_search(&mut self, advance: Option<bool>) {
         let pane = self.active_mut();
         pane.search.refresh(&pane.terminal.state);
-        if let Some(reverse) = advance {
-            pane.search.next(reverse);
+        match advance {
+            Some(reverse) => pane.search.next(reverse),
+            None => pane.search.select_nearest(&pane.terminal.state),
         }
         if let Some(found) = pane.search.current() {
-            pane.terminal.state.viewport_offset = (-found.start.0).max(0) as usize;
-            pane.terminal.state.viewport_offset = pane
-                .terminal
-                .state
-                .viewport_offset
-                .min(pane.terminal.state.scrollback.len());
-            pane.selection = Some(Selection {
-                start: found.start,
-                end: found.end,
-            });
+            let state = &mut pane.terminal.state;
+            let top = -(state.viewport_offset as i64);
+            if !(top..top + state.rows as i64).contains(&found.start.0) {
+                let context = state.rows as i64 / 3;
+                state.viewport_offset =
+                    ((context - found.start.0).max(0) as usize).min(state.scrollback.len());
+            }
+            pane.selection = Some(Selection::new(found.start, found.end, false));
         } else {
             pane.selection = None;
         }
@@ -1242,11 +1334,7 @@ impl TerminalWindow {
 
     /// Returns true if the key event was consumed at the window level (tab navigation etc.)
     /// Returns false if the key should be forwarded to PTY.
-    fn handle_key(
-        &mut self,
-        event: winit::event::KeyEvent,
-        // Actions that need App-level handling are returned as strings
-    ) -> KeyAction {
+    fn handle_key(&mut self, event: winit::event::KeyEvent, keymap: &keymap::Keymap) -> KeyAction {
         if event.state != ElementState::Pressed {
             return KeyAction::None;
         }
@@ -1256,6 +1344,9 @@ impl TerminalWindow {
         let alt = self.modifiers.alt_key();
         let sup = self.modifiers.super_key();
         let shift = self.modifiers.shift_key();
+        if self.modal.is_some() {
+            return self.modal_key(&event, keymap);
+        }
         if self.prompt.is_some() && !sup {
             match &event.logical_key {
                 Key::Named(NamedKey::Escape) => {
@@ -1263,6 +1354,9 @@ impl TerminalWindow {
                         self.active_mut().search = search::Search::default();
                         self.active_mut().selection = None;
                     }
+                }
+                Key::Named(NamedKey::Enter) if matches!(self.prompt, Some(Prompt::Find(_))) => {
+                    self.refresh_search(Some(!shift));
                 }
                 Key::Named(NamedKey::Enter) => {
                     if let Some(Prompt::Rename(text)) = self.prompt.take() {
@@ -1283,6 +1377,8 @@ impl TerminalWindow {
             return KeyAction::None;
         }
 
+        let action = winui::lookup_action(&event, self.modifiers, keymap);
+
         if ctrl
             && !sup
             && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("v"))
@@ -1292,8 +1388,8 @@ impl TerminalWindow {
             self.active_mut().clipboard_access.revoke();
         }
 
-        // Clear selection on any keypress (except Cmd+C and bare modifiers)
-        let is_cmd_c = sup && matches!(&event.logical_key, Key::Character(c) if c.as_str() == "c");
+        // Clear selection on any keypress (except Copy and bare modifiers)
+        let is_copy = matches!(action, Some(Action::Copy));
         let is_modifier_only = matches!(
             &event.logical_key,
             Key::Named(
@@ -1306,132 +1402,24 @@ impl TerminalWindow {
                     | NamedKey::CapsLock
             )
         );
-        if !is_cmd_c && !is_modifier_only && self.panes[self.active_pane].selection.is_some() {
+        if !is_copy && !is_modifier_only && self.panes[self.active_pane].selection.is_some() {
             self.panes[self.active_pane].selection = None;
             self.window.request_redraw();
         }
 
-        // ── Cmd chords ────────────────────────────────────────────────────────
+        if let Some(action) = action {
+            return KeyAction::Do(action);
+        }
+        // Unbound Cmd chords are never sent to the program.
         if sup {
-            match &event.logical_key {
-                Key::Named(NamedKey::ArrowLeft) => {
-                    if alt {
-                        // Cmd+Opt+Left: previous pane
-                        if self.panes.len() > 1 {
-                            self.set_active_pane(self.active_pane.saturating_sub(1));
-                        }
-                        return KeyAction::None;
-                    }
-                    self.pty_write(b"\x01");
-                    return KeyAction::None;
-                }
-                Key::Named(NamedKey::ArrowRight) => {
-                    if alt {
-                        // Cmd+Opt+Right: next pane
-                        if self.panes.len() > 1 {
-                            self.set_active_pane(self.active_pane + 1);
-                        }
-                        return KeyAction::None;
-                    }
-                    self.pty_write(b"\x05");
-                    return KeyAction::None;
-                }
-                Key::Named(NamedKey::ArrowUp) => {
-                    let n = self.active().terminal.state.rows as i32;
-                    self.active_mut().terminal.state.scroll_viewport(n);
-                    return KeyAction::None;
-                }
-                Key::Named(NamedKey::ArrowDown) => {
-                    let n = self.active().terminal.state.rows as i32;
-                    self.active_mut().terminal.state.scroll_viewport(-n);
-                    return KeyAction::None;
-                }
-                Key::Named(NamedKey::Home) => {
-                    self.active_mut().terminal.state.scroll_viewport(i32::MAX);
-                    return KeyAction::None;
-                }
-                Key::Named(NamedKey::End) => {
-                    self.active_mut().terminal.state.snap_to_bottom();
-                    return KeyAction::None;
-                }
-                Key::Named(NamedKey::Backspace) | Key::Named(NamedKey::Delete) => {
-                    self.pty_write(b"\x15");
-                    return KeyAction::None;
-                }
-                Key::Character(c) => match c.to_ascii_lowercase().as_str() {
-                    "f" => return KeyAction::Find,
-                    "g" => return KeyAction::FindNext(shift),
-                    "r" if shift => return KeyAction::RenamePane,
-                    "l" if shift => {
-                        self.active_mut().terminal.state.snap_to_bottom();
-                        return KeyAction::None;
-                    }
-                    "+" | "=" => return KeyAction::Zoom(1),
-                    "-" => return KeyAction::Zoom(-1),
-                    "0" => return KeyAction::ResetZoom,
-                    "c" => {
-                        if self.panes[self.active_pane].selection.is_some() {
-                            let raw = self.selection_text();
-                            if !raw.is_empty() {
-                                copy_to_clipboard(&strip_tcat_gutter(&raw));
-                            }
-                            self.panes[self.active_pane].selection = None;
-                            self.window.request_redraw();
-                        }
-                        return KeyAction::None;
-                    }
-                    "v" => {
-                        self.do_paste();
-                        return KeyAction::None;
-                    }
-                    "t" => {
-                        return KeyAction::OpenTab;
-                    }
-                    "w" => {
-                        return KeyAction::ClosePaneOrWindow;
-                    }
-                    "[" => {
-                        return KeyAction::PrevTab;
-                    }
-                    "]" => {
-                        return KeyAction::NextTab;
-                    }
-                    "d" => {
-                        if shift {
-                            return KeyAction::SplitHorizontal;
-                        } else {
-                            return KeyAction::SplitVertical;
-                        }
-                    }
-                    "k" => {
-                        self.pty_write(b"\x0b");
-                        return KeyAction::None;
-                    }
-                    "a" => {
-                        self.pty_write(b"\x01");
-                        return KeyAction::None;
-                    }
-                    "e" => {
-                        self.pty_write(b"\x05");
-                        return KeyAction::None;
-                    }
-                    s => {
-                        if let Some(d) = s.chars().next().and_then(|c| c.to_digit(10))
-                            && d >= 1
-                        {
-                            return KeyAction::SelectTab(d as usize);
-                        }
-                        return KeyAction::None;
-                    }
-                },
-                _ => return KeyAction::None,
-            }
+            return KeyAction::None;
         }
 
         let terminal_key = match &event.logical_key {
             Key::Named(key) => match key {
                 NamedKey::Enter => Some(input::Key::Enter),
                 NamedKey::Tab => Some(input::Key::Tab),
+                NamedKey::Space => Some(input::Key::Text(" ".into())),
                 NamedKey::Backspace => Some(input::Key::Backspace),
                 NamedKey::Escape => Some(input::Key::Escape),
                 NamedKey::ArrowUp => Some(input::Key::Up),
@@ -1510,53 +1498,12 @@ impl TerminalWindow {
     }
 }
 
-fn selection_text_for_range(
-    state: &terminal::TerminalState,
-    (r0, c0, r1, c1): (usize, usize, usize, usize),
-) -> String {
-    let mut result = String::new();
-    for row in r0..=r1 {
-        let col_start = if row == r0 { c0 } else { 0 };
-        let col_end = if row == r1 { c1 + 1 } else { state.cols };
-        let mut line = String::new();
-        for col in col_start..col_end.min(state.cols) {
-            let cell = state.visual_cell(row, col);
-            if cell.c != '\0' {
-                line.push(cell.c);
-                for &combining in cell.combining_chars() {
-                    line.push(combining);
-                }
-            }
-        }
-        if row > r0 && !state.visual_row_wrapped(row - 1) {
-            result.push('\n');
-        }
-        if row < r1 && state.visual_row_wrapped(row) {
-            result.push_str(&line);
-        } else {
-            result.push_str(line.trim_end());
-        }
-    }
-    result
-}
-
 // ── KeyAction ─────────────────────────────────────────────────────────────────
 
 enum KeyAction {
     None,
-    OpenTab,
-    ClosePaneOrWindow,
-    PrevTab,
-    NextTab,
-    SelectTab(usize),
-    SplitVertical,
-    SplitHorizontal,
-    Zoom(i8),
-    ResetZoom,
-    Find,
-    FindNext(bool),
-    RenamePane,
     SaveSession,
+    Do(Action),
 }
 
 // ── App ───────────────────────────────────────────────────────────────────────
@@ -1590,6 +1537,13 @@ struct App {
     /// Last successful session-file write. Used to throttle the periodic
     /// save inside `about_to_wait()`.
     last_session_save: Instant,
+    keymap: keymap::Keymap,
+    /// Clipboard writes requested by programs (OSC 52).
+    program_clipboard: clipboard::Writer,
+    /// Preference mistakes to show once the first window exists.
+    startup_problems: Vec<String>,
+    /// Recently closed tabs for Cmd+Shift+T, newest last.
+    closed_tabs: std::collections::VecDeque<session::SavedWindow>,
 }
 
 impl App {
@@ -1597,11 +1551,20 @@ impl App {
         proxy: EventLoopProxy<AppEvent>,
         pending_restore: Option<session::SavedSession>,
     ) -> Self {
-        let mut preferences = preferences::Preferences::load();
+        let (mut preferences, mut startup_problems) = preferences::Preferences::load();
         if std::env::args().any(|arg| arg == "--tmux") {
             preferences.use_tmux = true;
         }
+        let (keymap, problems) = keymap::Keymap::with_overrides(&preferences.keybindings);
+        startup_problems.extend(problems.iter().map(|p| format!("Key bindings: {p}")));
+        for problem in &startup_problems {
+            eprintln!("term: {problem}");
+        }
         Self {
+            keymap,
+            program_clipboard: clipboard::Writer::new(copy_to_clipboard),
+            startup_problems,
+            closed_tabs: std::collections::VecDeque::new(),
             wgpu: None,
             windows: HashMap::new(),
             pane_to_window: HashMap::new(),
@@ -1646,29 +1609,7 @@ impl App {
                 Some(w) => w,
                 None => continue,
             };
-            let inner = tw.window.inner_size();
-            let outer = tw.window.outer_position().ok();
-            windows.push(session::SavedWindow {
-                outer_x: outer.map(|p| p.x),
-                outer_y: outer.map(|p| p.y),
-                inner_w: inner.width,
-                inner_h: inner.height,
-                split: tw.split.map(|d| match d {
-                    SplitDir::Vertical => session::SavedSplit::Vertical,
-                    SplitDir::Horizontal => session::SavedSplit::Horizontal,
-                }),
-                active_pane: tw.active_pane,
-                panes: tw
-                    .panes
-                    .iter()
-                    .map(|p| session::SavedPane {
-                        cwd: p.terminal.state.current_dir.clone(),
-                        title: p.title().to_string(),
-                        tmux_session: p.tmux_session.clone(),
-                        label: p.label.clone(),
-                    })
-                    .collect(),
-            });
+            windows.push(tw.saved_window());
         }
         session::SavedSession {
             schema: session::SCHEMA_VERSION,
@@ -1947,9 +1888,15 @@ impl App {
             let _ = reader_proxy.send_event(AppEvent::PtyExit { pane_id });
         });
 
+        let mut terminal = Terminal::new(cols, rows);
+        // Until the shell reports its own (OSC 7), so an immediate split or
+        // session save still knows the directory.
+        if let Some(dir) = cwd.filter(|dir| Path::new(dir).is_dir()) {
+            terminal.state.current_dir = dir.to_string();
+        }
         Some(Pane {
             id: pane_id,
-            terminal: Terminal::new(cols, rows),
+            terminal,
             pty_master: pair.master,
             pty_writer: pty_input::Input::spawn(writer),
             input_error: None,
@@ -1958,8 +1905,10 @@ impl App {
             shell_pid,
             tmux_session,
             clipboard_access: clipboard::Access::default(),
+            notify_limit: notify::Limiter::default(),
             label: None,
             activity: false,
+            resized_at: Instant::now(),
             search: search::Search::default(),
             pty_output,
             pty_scratch: Vec::new(),
@@ -1973,14 +1922,21 @@ impl App {
         })
     }
 
+    /// New tab starting in the working directory of the focused pane.
     fn open_tab(&mut self, event_loop: &ActiveEventLoop) {
-        let _ = self.open_tab_with_saved(event_loop, None);
+        let cwd = self
+            .focused_window
+            .and_then(|id| self.windows.get(&id))
+            .map(|tw| tw.active().terminal.state.current_dir.clone())
+            .filter(|dir| !dir.is_empty());
+        let _ = self.open_tab_with_saved(event_loop, None, cwd.as_deref());
     }
 
     fn open_tab_with_saved(
         &mut self,
         event_loop: &ActiveEventLoop,
         saved: Option<&session::SavedWindow>,
+        cwd_hint: Option<&str>,
     ) -> Option<(WindowId, bool)> {
         let wgpu = match &self.wgpu {
             Some(w) => w,
@@ -2076,7 +2032,8 @@ impl App {
         let proxy = self.proxy.clone();
         let cwd = saved
             .and_then(|window| window.panes.first())
-            .map(|pane| pane.cwd.as_str());
+            .map(|pane| pane.cwd.as_str())
+            .or(cwd_hint);
         let first_pane = self.create_pane_in(
             window_id,
             &proxy,
@@ -2088,27 +2045,15 @@ impl App {
                 .and_then(|p| p.tmux_session.as_deref()),
         )?;
 
-        let tw = TerminalWindow {
+        let tw = TerminalWindow::new(
             window,
             surface,
             surface_config,
             renderer,
-            panes: vec![first_pane],
-            active_pane: 0,
-            split: None,
-            modifiers: ModifiersState::empty(),
-            cursor_pos: (-1., -1.),
-            pressed_mouse: None,
-            ime_preedit: String::new(),
-            prompt: None,
-            sel_anchor: None,
-            selecting: false,
-            sel_scroll: 0,
-            scroll_frac: 0.0,
-            cursor_visible: true,
-            last_blink: Instant::now(),
+            first_pane,
             content_top_inset,
-        };
+            winui::WindowOptions::from_preferences(&self.preferences),
+        );
         tw.sync_title();
         self.windows.insert(window_id, tw);
         let layout_complete = saved
@@ -2130,8 +2075,20 @@ impl App {
         Some((window_id, layout_complete))
     }
 
+    /// Split the active pane; the new shell starts in the same directory.
     fn add_split(&mut self, window_id: WindowId, dir: SplitDir) {
-        let _ = self.add_split_in(window_id, dir, None, None);
+        let cwd = self
+            .windows
+            .get(&window_id)
+            .map(|tw| tw.active().terminal.state.current_dir.clone())
+            .filter(|dir| !dir.is_empty());
+        if let Some(tw) = self.windows.get_mut(&window_id)
+            && !tw.can_split_active(dir)
+        {
+            tw.toast(picker::ToastKind::Warning, "No room for another pane here");
+            return;
+        }
+        let _ = self.add_split_in(window_id, dir, cwd.as_deref(), None);
     }
 
     fn add_split_in(
@@ -2141,38 +2098,35 @@ impl App {
         cwd: Option<&str>,
         saved_tmux: Option<&str>,
     ) -> bool {
+        const MAX_PANES: usize = 12;
         let tw = match self.windows.get_mut(&window_id) {
             Some(w) => w,
             None => return false,
         };
-        if tw.panes.len() >= 2 {
-            return false; // already split
+        if tw.panes.len() >= MAX_PANES {
+            tw.toast(picker::ToastKind::Warning, "Too many panes in this tab");
+            return false;
         }
-        let idx = tw.panes.len(); // will be 1
-
-        // Temporarily compute size; we need renderer + content layout size.
-        let sz = tw.window.inner_size();
         let cw = tw.renderer.cell_width;
         let ch = tw.renderer.cell_height;
-        let (_, _, content_width, content_height) = tw.pane_rects().into_iter().next().unwrap_or((
-            0.0,
-            0.0,
-            sz.width as f32,
-            sz.height as f32,
-        ));
+        // The new pane starts at half of the pane being split; the layout
+        // pass below settles the final sizes.
+        let (_, _, width, height) = tw.pane_rects()[tw.active_pane];
+        let area = tw.content_area();
+        let (width, height) = if width > 0. {
+            (width, height)
+        } else {
+            (area.w, area.h)
+        };
         let (cols, rows) = match dir {
-            SplitDir::Vertical => {
-                let half = (content_width / 2.).floor() as usize;
-                let cols = (half / cw).max(1);
-                let rows = (content_height as usize / ch).max(1);
-                (cols, rows)
-            }
-            SplitDir::Horizontal => {
-                let half = (content_height / 2.).floor() as usize;
-                let cols = (content_width as usize / cw).max(1);
-                let rows = (half / ch).max(1);
-                (cols, rows)
-            }
+            SplitDir::Vertical => (
+                ((width / 2.) as usize / cw).max(1),
+                (height as usize / ch).max(1),
+            ),
+            SplitDir::Horizontal => (
+                (width as usize / cw).max(1),
+                ((height / 2.) as usize / ch).max(1),
+            ),
         };
 
         let proxy = self.proxy.clone();
@@ -2181,25 +2135,18 @@ impl App {
             None => return false,
         };
         let tw = self.windows.get_mut(&window_id).unwrap();
-        tw.split = Some(dir);
-        tw.panes.push(new_pane);
-        tw.active_pane = idx;
-
-        // Also resize the first pane to its new half
-        let rects = tw.pane_rects();
-        for (i, pane) in tw.panes.iter_mut().enumerate() {
-            if let Some(&(_, _, pw, ph)) = rects.get(i) {
-                let cols = (pw as usize / cw).max(1);
-                let rows = (ph as usize / ch).max(1);
-                pane.terminal.resize(cols, rows);
-                let _ = pane.pty_master.resize(PtySize {
-                    rows: rows as u16,
-                    cols: cols as u16,
-                    pixel_width: sz.width as u16,
-                    pixel_height: sz.height as u16,
-                });
-            }
+        let target = tw.active().id;
+        let new_id = new_pane.id;
+        if !tw.layout.split(target, dir, new_id) {
+            self.pane_to_window.remove(&new_id);
+            return false;
         }
+        tw.panes.push(new_pane);
+        tw.sync_pane_order();
+        tw.active_pane = tw.pane_index(new_id).unwrap_or(0);
+        tw.resize_panes();
+        tw.update_ghost();
+        tw.sync_title();
         true
     }
 
@@ -2207,29 +2154,73 @@ impl App {
     /// native window's size and position are applied before creation.
     fn restore_window_layout(&mut self, window_id: WindowId, saved: &session::SavedWindow) -> bool {
         let mut complete = true;
-        match (saved.split, saved.panes.get(1)) {
-            (Some(saved_split), Some(second)) => {
-                let split = match saved_split {
-                    session::SavedSplit::Vertical => SplitDir::Vertical,
-                    session::SavedSplit::Horizontal => SplitDir::Horizontal,
-                };
-                complete = self.add_split_in(
+        if let (Some(node), true) = (&saved.layout, saved.panes.len() >= 2) {
+            let proxy = self.proxy.clone();
+            let (cols, rows) = match self.windows.get(&window_id) {
+                Some(tw) => {
+                    let state = &tw.active().terminal.state;
+                    ((state.cols / 2).max(1), state.rows)
+                }
+                None => return false,
+            };
+            let mut ids = vec![self.windows[&window_id].panes[0].id];
+            for saved_pane in &saved.panes[1..] {
+                match self.create_pane_in(
                     window_id,
-                    split,
-                    Some(second.cwd.as_str()),
-                    second.tmux_session.as_deref(),
-                );
+                    &proxy,
+                    cols,
+                    rows,
+                    Some(saved_pane.cwd.as_str()),
+                    saved_pane.tmux_session.as_deref(),
+                ) {
+                    Some(pane) => {
+                        ids.push(pane.id);
+                        if let Some(tw) = self.windows.get_mut(&window_id) {
+                            tw.panes.push(pane);
+                        }
+                    }
+                    None => complete = false,
+                }
             }
-            (None, None) => {}
-            _ => complete = false,
+            if let Some(tw) = self.windows.get_mut(&window_id) {
+                tw.layout = layout::Layout::from_saved(node, &ids).unwrap_or_else(|| {
+                    // Unreadable tree: fall back to a row of equal panes.
+                    complete = false;
+                    let mut fallback = layout::Layout::new(ids[0]);
+                    for pair in ids.windows(2) {
+                        fallback.split(pair[0], SplitDir::Vertical, pair[1]);
+                    }
+                    fallback
+                });
+                tw.sync_pane_order();
+            }
+        } else {
+            match (saved.split, saved.panes.get(1)) {
+                (Some(saved_split), Some(second)) => {
+                    let split = match saved_split {
+                        session::SavedSplit::Vertical => SplitDir::Vertical,
+                        session::SavedSplit::Horizontal => SplitDir::Horizontal,
+                    };
+                    complete = self.add_split_in(
+                        window_id,
+                        split,
+                        Some(second.cwd.as_str()),
+                        second.tmux_session.as_deref(),
+                    );
+                }
+                (None, None) => {}
+                _ => complete = false,
+            }
         }
 
         if let Some(tw) = self.windows.get_mut(&window_id) {
+            // `panes` is in layout order, which is the order they were saved in.
             for (pane, saved_pane) in tw.panes.iter_mut().zip(&saved.panes) {
                 pane.terminal.state.title = saved_pane.title.clone();
                 pane.label = saved_pane.label.clone();
             }
             tw.active_pane = saved.active_pane.min(tw.panes.len().saturating_sub(1));
+            tw.resize_panes();
             tw.sync_title();
             tw.window.request_redraw();
             complete &= tw.panes.len() == saved.panes.len().max(1);
@@ -2274,42 +2265,11 @@ impl App {
             None => return,
         };
         if tw.panes.len() <= 1 {
-            // Close the window
             self.close_window(window_id, event_loop);
         } else {
-            // Remove the active pane
-            let ai = tw.active_pane;
-            let removed_id = tw.panes[ai].id;
-            tw.panes.remove(ai);
-            tw.active_pane = tw.active_pane.min(tw.panes.len() - 1);
-            tw.split = None;
+            let removed_id = tw.active().id;
+            tw.remove_pane(removed_id);
             self.pane_to_window.remove(&removed_id);
-
-            // Resize the remaining pane to fill the window
-            let tw = self.windows.get_mut(&window_id).unwrap();
-            let sz = tw.window.inner_size();
-            let cw = tw.renderer.cell_width;
-            let ch = tw.renderer.cell_height;
-            let (_, _, pw, ph) = tw.pane_rects().into_iter().next().unwrap_or((
-                0.0,
-                0.0,
-                sz.width as f32,
-                sz.height as f32,
-            ));
-            let cols = (pw as usize / cw).max(1);
-            let rows = (ph as usize / ch).max(1);
-            if let Some(pane) = tw.panes.get_mut(0) {
-                pane.terminal.resize(cols, rows);
-                let _ = pane.pty_master.resize(PtySize {
-                    rows: rows as u16,
-                    cols: cols as u16,
-                    pixel_width: sz.width as u16,
-                    pixel_height: sz.height as u16,
-                });
-            }
-            tw.update_ghost();
-            tw.sync_title();
-            tw.window.request_redraw();
         }
     }
 
@@ -2317,6 +2277,11 @@ impl App {
         if let Some(tw) = self.windows.remove(&window_id) {
             for pane in &tw.panes {
                 self.pane_to_window.remove(&pane.id);
+            }
+            // Only worth reopening if more than a bare, never-used shell.
+            self.closed_tabs.push_back(tw.saved_window());
+            while self.closed_tabs.len() > 10 {
+                self.closed_tabs.pop_front();
             }
         }
         if self.focused_window == Some(window_id) {
@@ -2505,27 +2470,15 @@ impl ApplicationHandler<AppEvent> for App {
             None => return,
         };
 
-        let tw = TerminalWindow {
+        let tw = TerminalWindow::new(
             window,
             surface,
             surface_config,
             renderer,
-            panes: vec![first_pane],
-            active_pane: 0,
-            split: None,
-            modifiers: ModifiersState::empty(),
-            cursor_pos: (-1., -1.),
-            pressed_mouse: None,
-            ime_preedit: String::new(),
-            prompt: None,
-            sel_anchor: None,
-            selecting: false,
-            sel_scroll: 0,
-            scroll_frac: 0.0,
-            cursor_visible: true,
-            last_blink: Instant::now(),
+            first_pane,
             content_top_inset,
-        };
+            winui::WindowOptions::from_preferences(&self.preferences),
+        );
         tw.sync_title();
         self.windows.insert(window_id, tw);
         let first_layout_complete = first_saved
@@ -2542,6 +2495,17 @@ impl ApplicationHandler<AppEvent> for App {
             platform::setup_add_tab_button(ns_view);
         }
 
+        if let Some(tw) = self.windows.get_mut(&window_id) {
+            for problem in self.startup_problems.drain(..) {
+                tw.toasts.push(
+                    problem,
+                    picker::ToastKind::Warning,
+                    Instant::now(),
+                    Duration::from_secs(12),
+                );
+            }
+        }
+
         // Re-number all tab labels now that a new tab has been added.
         self.sync_all_titles();
 
@@ -2555,7 +2519,7 @@ impl ApplicationHandler<AppEvent> for App {
             }
             let mut restore_complete = first_layout_complete;
             for saved_window in saved.windows.iter().skip(1) {
-                let restored = self.open_tab_with_saved(event_loop, Some(saved_window));
+                let restored = self.open_tab_with_saved(event_loop, Some(saved_window), None);
                 restore_complete &= restored
                     .as_ref()
                     .is_some_and(|(_, layout_complete)| *layout_complete);
@@ -2600,6 +2564,11 @@ impl ApplicationHandler<AppEvent> for App {
             // Re-sync all tab numbers when a window gains focus — this fires
             // after a drag-reorder because macOS activates the moved tab.
             WindowEvent::Focused(focused) => {
+                if let Some(tw) = self.windows.get_mut(&window_id) {
+                    tw.focused = focused;
+                    tw.drop_hover = 0;
+                    tw.window.request_redraw();
+                }
                 if focused {
                     self.focused_window = Some(window_id);
                     if let Some(tw) = self.windows.get_mut(&window_id) {
@@ -2661,7 +2630,9 @@ impl ApplicationHandler<AppEvent> for App {
                     match event {
                         winit::event::Ime::Commit(text) => {
                             tw.ime_preedit.clear();
-                            if tw.prompt.is_some() {
+                            if tw.modal.is_some() {
+                                tw.modal_text(&text);
+                            } else if tw.prompt.is_some() {
                                 tw.change_prompt_text(Some(&text), false);
                             } else {
                                 tw.pty_write(text.as_bytes());
@@ -2677,175 +2648,33 @@ impl ApplicationHandler<AppEvent> for App {
 
             WindowEvent::KeyboardInput { event, .. } => {
                 let action = if let Some(tw) = self.windows.get_mut(&window_id) {
-                    let a = tw.handle_key(event);
+                    let a = tw.handle_key(event, &self.keymap);
                     tw.window.request_redraw();
                     a
                 } else {
                     KeyAction::None
                 };
-
                 match action {
                     KeyAction::None => {}
                     KeyAction::SaveSession => {
                         self.save_session_now();
                     }
-                    KeyAction::Find => {
-                        if let Some(tw) = self.windows.get_mut(&window_id) {
-                            tw.prompt = Some(Prompt::Find(tw.active().search.query.clone()));
-                            tw.refresh_search(None);
-                        }
-                    }
-                    KeyAction::FindNext(reverse) => {
-                        if let Some(tw) = self.windows.get_mut(&window_id) {
-                            tw.refresh_search(Some(reverse));
-                        }
-                    }
-                    KeyAction::RenamePane => {
-                        if let Some(tw) = self.windows.get_mut(&window_id) {
-                            tw.prompt = Some(Prompt::Rename(
-                                tw.active().label.clone().unwrap_or_default(),
-                            ));
-                            tw.window.request_redraw();
-                        }
-                    }
-                    KeyAction::Zoom(delta) => {
-                        self.set_font_size(self.preferences.font_size + delta as f32)
-                    }
-                    KeyAction::ResetZoom => self.set_font_size(FONT_SIZE_PT),
-                    KeyAction::OpenTab => {
-                        self.open_tab(event_loop);
-                    }
-                    KeyAction::ClosePaneOrWindow => {
-                        self.close_pane_or_window(window_id, event_loop);
-                        if let Some(tw) = self.windows.get(&window_id) {
-                            tw.sync_title();
-                            tw.window.request_redraw();
-                        }
-                    }
-                    KeyAction::PrevTab => {
-                        #[cfg(target_os = "macos")]
-                        if let Some(tw) = self.windows.get(&window_id)
-                            && let Some(ns_view) = ns_view_ptr(&tw.window)
-                        {
-                            platform::select_prev_tab(ns_view);
-                        }
-                    }
-                    KeyAction::NextTab => {
-                        #[cfg(target_os = "macos")]
-                        if let Some(tw) = self.windows.get(&window_id)
-                            && let Some(ns_view) = ns_view_ptr(&tw.window)
-                        {
-                            platform::select_next_tab(ns_view);
-                        }
-                    }
-                    KeyAction::SelectTab(_n) => {
-                        #[cfg(target_os = "macos")]
-                        if let Some(tw) = self.windows.get(&window_id)
-                            && let Some(ns_view) = ns_view_ptr(&tw.window)
-                        {
-                            platform::select_tab_at_index(ns_view, _n);
-                        }
-                    }
-                    KeyAction::SplitVertical => {
-                        self.add_split(window_id, SplitDir::Vertical);
-                        if let Some(tw) = self.windows.get(&window_id) {
-                            tw.window.request_redraw();
-                        }
-                    }
-                    KeyAction::SplitHorizontal => {
-                        self.add_split(window_id, SplitDir::Horizontal);
-                        if let Some(tw) = self.windows.get(&window_id) {
-                            tw.window.request_redraw();
-                        }
-                    }
+                    KeyAction::Do(action) => self.run_action(event_loop, window_id, action),
                 }
             }
 
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some(tw) = self.windows.get_mut(&window_id) {
-                    tw.cursor_pos = (position.x, position.y);
-                    tw.update_cursor_icon();
-                    if !tw.selecting
-                        && !tw.modifiers.shift_key()
-                        && let Some((pi, row, col)) = tw.pixel_to_pane_cell(position.x, position.y)
-                        && pi == tw.active_pane
-                    {
-                        let state = &tw.panes[pi].terminal.state;
-                        if let Some(report) = input::mouse_motion(
-                            state.mouse_mode,
-                            state.mouse_sgr,
-                            tw.pressed_mouse,
-                            row,
-                            col,
-                            mouse_modifiers(tw.modifiers),
-                        ) {
-                            tw.panes[pi].write(&report);
-                        }
-                    }
-
-                    if tw.selecting {
-                        if let Some(anchor) = tw.sel_anchor {
-                            let cell =
-                                tw.pixel_to_grid_cell(position.x, position.y).or_else(|| {
-                                    // Clamp to nearest edge
-                                    let rects = tw.pane_rects();
-                                    let ai = tw.active_pane;
-                                    let (ox, oy, pw, ph) = rects.get(ai).copied().unwrap_or((
-                                        0.,
-                                        0.,
-                                        tw.window.inner_size().width as f32,
-                                        tw.window.inner_size().height as f32,
-                                    ));
-                                    let cw = tw.renderer.cell_width as f64;
-                                    let vis_cols = (pw as usize / tw.renderer.cell_width).max(1);
-                                    let vis_rows = (ph as usize / tw.renderer.cell_height).max(1);
-                                    let vo = tw.panes[ai].terminal.state.viewport_offset as i64;
-                                    let col = ((position.x - ox as f64).max(0.) / cw) as usize;
-                                    let col = col.min(vis_cols.saturating_sub(1));
-                                    if position.y < oy as f64 {
-                                        Some((ai, -vo, col))
-                                    } else {
-                                        Some((ai, vis_rows as i64 - 1 - vo, col))
-                                    }
-                                });
-                            if let Some((_pi, grid_row, col)) = cell {
-                                let c = (grid_row, col);
-                                tw.panes[tw.active_pane].selection = if c != anchor {
-                                    Some(Selection {
-                                        start: anchor,
-                                        end: c,
-                                    })
-                                } else {
-                                    None
-                                };
-                            }
-
-                            // Auto-scroll detection
-                            let ai = tw.active_pane;
-                            let rects = tw.pane_rects();
-                            let (_ox, oy, _pw, ph) =
-                                rects.get(ai).copied().unwrap_or((0., 0., 0., 0.));
-                            let ch = tw.renderer.cell_height as f64;
-                            let vis_rows = (ph as usize / tw.renderer.cell_height).max(1);
-                            let term_bottom = oy as f64 + vis_rows as f64 * ch;
-                            tw.sel_scroll = if position.y < oy as f64 {
-                                1
-                            } else if position.y >= term_bottom {
-                                -1
-                            } else {
-                                0
-                            };
-                            tw.window.request_redraw();
-                        }
-                    } else {
-                        tw.window.request_redraw();
-                    }
+                    tw.cursor_moved(position.x, position.y);
                 }
             }
 
             WindowEvent::CursorLeft { .. } => {
                 if let Some(tw) = self.windows.get_mut(&window_id) {
                     tw.cursor_pos = (-1., -1.);
+                    tw.hover_link = None;
+                    tw.scrollbar_hover = None;
+                    tw.divider_hover = None;
                     tw.window.request_redraw();
                 }
             }
@@ -2855,103 +2684,12 @@ impl ApplicationHandler<AppEvent> for App {
                 button: winit::event::MouseButton::Left,
                 ..
             } => {
-                if let Some(tw) = self.windows.get_mut(&window_id) {
-                    let (mx, my) = tw.cursor_pos;
-                    let sup = tw.modifiers.super_key();
-                    if tw.pixel_to_pane_cell(mx, my).is_none()
-                        && let Some(pi) = tw.pane_at_pixel(mx, my)
-                    {
-                        tw.set_active_pane(pi);
-                        tw.active_mut().terminal.state.snap_to_bottom();
-                        tw.window.request_redraw();
-                        return;
-                    }
-
-                    // Cmd+click: open URL or OSC 8 link
-                    let opened = if sup {
-                        if let Some((pi, row, col)) = tw.pixel_to_pane_cell(mx, my) {
-                            let rects = tw.pane_rects();
-                            let (_, _, pw, ph) = rects.get(pi).copied().unwrap_or((0., 0., 0., 0.));
-                            let vis_cols = (pw as usize / tw.renderer.cell_width).max(1);
-                            let vis_rows = (ph as usize / tw.renderer.cell_height).max(1);
-                            // Check OSC 8 link first (higher priority than raw URL detection).
-                            let osc8_url = {
-                                let cell =
-                                    tw.panes[pi].terminal.display_state().visual_cell(row, col);
-                                if cell.link_id != 0 {
-                                    let idx = (cell.link_id as usize).saturating_sub(1);
-                                    tw.panes[pi]
-                                        .terminal
-                                        .display_state()
-                                        .links
-                                        .get(idx)
-                                        .cloned()
-                                } else {
-                                    None
-                                }
-                            };
-                            let url = osc8_url.or_else(|| {
-                                tw.panes[pi]
-                                    .urls_cached(vis_rows, vis_cols)
-                                    .iter()
-                                    .find(|(r, c0, c1, _)| *r == row && col >= *c0 && col < *c1)
-                                    .map(|(_, _, _, u)| u.clone())
-                            });
-                            if let Some(u) = url {
-                                // Only open http/https URLs — defence in depth against
-                                // file:// or custom-scheme injection via terminal output.
-                                if should_open_url(&u) {
-                                    let _ = std::process::Command::new("open").arg(&u).spawn();
-                                }
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-
-                    if !opened {
-                        let pane_cell = tw.pixel_to_pane_cell(mx, my);
-                        let mouse_report = pane_cell
-                            .filter(|_| !tw.modifiers.shift_key())
-                            .and_then(|(pi, row, col)| {
-                                mouse_button_report_mods(
-                                    &tw.panes[pi].terminal.state,
-                                    0,
-                                    true,
-                                    Some((row, col)),
-                                    mouse_modifiers(tw.modifiers),
-                                )
-                                .map(|report| (pi, report))
-                            });
-                        if let Some((pi, report)) = mouse_report {
-                            tw.set_active_pane(pi);
-                            tw.pressed_mouse = Some(0);
-                            tw.selecting = false;
-                            tw.sel_anchor = None;
-                            tw.sel_scroll = 0;
-                            tw.panes[pi].selection = None;
-                            tw.panes[pi].write(&report);
-                        } else {
-                            // Activate pane under cursor
-                            if let Some(pi) = tw.pane_at_pixel(mx, my) {
-                                tw.set_active_pane(pi);
-                            }
-                            // Start selection
-                            tw.panes[tw.active_pane].selection = None;
-                            if let Some((_pi, grid_row, col)) = tw.pixel_to_grid_cell(mx, my) {
-                                tw.sel_anchor = Some((grid_row, col));
-                            } else {
-                                tw.sel_anchor = None;
-                            }
-                            tw.selecting = true;
-                        }
-                    }
-                    tw.window.request_redraw();
+                let action = self
+                    .windows
+                    .get_mut(&window_id)
+                    .and_then(|tw| tw.mouse_left_pressed());
+                if let Some(action) = action {
+                    self.run_action(event_loop, window_id, action);
                 }
             }
 
@@ -2961,44 +2699,7 @@ impl ApplicationHandler<AppEvent> for App {
                 ..
             } => {
                 if let Some(tw) = self.windows.get_mut(&window_id) {
-                    let (mx, my) = tw.cursor_pos;
-                    let was_pressed = tw.pressed_mouse.take();
-                    let fallback = was_pressed.map(|_| {
-                        let (x, y, w, h) = tw.pane_rects()[tw.active_pane];
-                        let col =
-                            (((mx - x as f64).max(0.)) / tw.renderer.cell_width as f64) as usize;
-                        let row =
-                            (((my - y as f64).max(0.)) / tw.renderer.cell_height as f64) as usize;
-                        (
-                            tw.active_pane,
-                            row.min((h as usize / tw.renderer.cell_height).max(1) - 1),
-                            col.min((w as usize / tw.renderer.cell_width).max(1) - 1),
-                        )
-                    });
-                    let report = tw
-                        .pixel_to_pane_cell(mx, my)
-                        .filter(|(pi, _, _)| *pi == tw.active_pane)
-                        .or(fallback)
-                        .filter(|_| was_pressed.is_some() || !tw.modifiers.shift_key())
-                        .and_then(|(pi, row, col)| {
-                            mouse_button_report_mods(
-                                &tw.panes[pi].terminal.state,
-                                0,
-                                false,
-                                Some((row, col)),
-                                mouse_modifiers(tw.modifiers),
-                            )
-                        });
-                    if let Some(report) = report {
-                        tw.panes[tw.active_pane].write(&report);
-                    } else {
-                        tw.selecting = false;
-                        tw.sel_scroll = 0;
-                        if tw.panes[tw.active_pane].selection.is_none() {
-                            tw.sel_anchor = None;
-                        }
-                    }
-                    tw.window.request_redraw();
+                    tw.mouse_left_released();
                 }
             }
 
@@ -3008,61 +2709,64 @@ impl ApplicationHandler<AppEvent> for App {
                     winit::event::MouseButton::Right | winit::event::MouseButton::Middle
                 ) =>
             {
-                if let Some(tw) = self.windows.get_mut(&window_id)
-                    && !tw.modifiers.shift_key()
-                    && let Some((pi, row, col)) =
-                        tw.pixel_to_pane_cell(tw.cursor_pos.0, tw.cursor_pos.1)
-                {
-                    let button = if button == winit::event::MouseButton::Middle {
-                        1
-                    } else {
-                        2
-                    };
-                    let pressed = state == ElementState::Pressed;
-                    if let Some(report) = mouse_button_report_mods(
-                        &tw.panes[pi].terminal.state,
-                        button,
-                        pressed,
-                        Some((row, col)),
-                        mouse_modifiers(tw.modifiers),
-                    ) {
-                        tw.set_active_pane(pi);
-                        tw.pressed_mouse = if pressed { Some(button) } else { None };
-                        tw.panes[pi].write(&report);
-                    }
+                let action = self.windows.get_mut(&window_id).and_then(|tw| {
+                    tw.mouse_other(button, state == ElementState::Pressed, &self.keymap)
+                });
+                if let Some(action) = action {
+                    self.run_action(event_loop, window_id, action);
                 }
             }
 
             WindowEvent::MouseWheel { delta, .. } => {
                 if let Some(tw) = self.windows.get_mut(&window_id) {
-                    let lines =
-                        mouse_wheel_lines(&delta, tw.renderer.cell_height, &mut tw.scroll_frac);
-                    let mut target = tw.active_pane;
-                    let cell = if lines != 0 {
-                        let (mx, my) = tw.cursor_pos;
-                        tw.pixel_to_pane_cell(mx, my).map(|(pi, row, col)| {
-                            target = pi;
-                            (row, col)
-                        })
-                    } else {
-                        None
-                    };
-                    let action = {
-                        let state = &tw.panes[target].terminal.state;
-                        mouse_wheel_action(state, lines, cell)
-                    };
-                    match action {
-                        MouseWheelAction::None => {}
-                        MouseWheelAction::LocalViewport(lines) => {
-                            tw.panes[target].terminal.state.scroll_viewport(lines);
-                            tw.window.request_redraw();
-                        }
-                        MouseWheelAction::PtyWrites(writes) => {
-                            for seq in writes {
-                                tw.panes[target].write(&seq);
-                            }
-                        }
-                    }
+                    tw.mouse_wheel(delta);
+                }
+            }
+
+            // Trackpad pinch → font size.
+            WindowEvent::PinchGesture { delta, phase, .. } => {
+                let action = self
+                    .windows
+                    .get_mut(&window_id)
+                    .and_then(|tw| tw.pinch_gesture(delta, phase == TouchPhase::Started));
+                if let Some(action) = action {
+                    self.run_action(event_loop, window_id, action);
+                }
+            }
+
+            // Smart-zoom (two-finger double tap) → zoom the pane under the pointer.
+            WindowEvent::DoubleTapGesture { .. } => {
+                if let Some(tw) = self.windows.get_mut(&window_id) {
+                    tw.focus_pane_under_pointer();
+                }
+                self.run_action(event_loop, window_id, Action::ToggleZoomPane);
+            }
+
+            WindowEvent::RotationGesture { delta, phase, .. } => {
+                let action = self
+                    .windows
+                    .get_mut(&window_id)
+                    .and_then(|tw| tw.rotation_gesture(delta, phase == TouchPhase::Started));
+                if let Some(action) = action {
+                    self.run_action(event_loop, window_id, action);
+                }
+            }
+
+            WindowEvent::HoveredFile(_) => {
+                if let Some(tw) = self.windows.get_mut(&window_id) {
+                    tw.drop_hover += 1;
+                    tw.window.request_redraw();
+                }
+            }
+            WindowEvent::HoveredFileCancelled => {
+                if let Some(tw) = self.windows.get_mut(&window_id) {
+                    tw.drop_hover = 0;
+                    tw.window.request_redraw();
+                }
+            }
+            WindowEvent::DroppedFile(path) => {
+                if let Some(tw) = self.windows.get_mut(&window_id) {
+                    tw.drop_file(&path);
                 }
             }
 
@@ -3133,37 +2837,12 @@ impl ApplicationHandler<AppEvent> for App {
             }
 
             // Auto-scroll while selection drag extends beyond terminal area
-            if tw.selecting && tw.sel_scroll != 0 {
-                let dir = tw.sel_scroll;
-                tw.panes[tw.active_pane].terminal.state.scroll_viewport(dir);
-                if let Some(anchor) = tw.sel_anchor {
-                    let rects = tw.pane_rects();
-                    let ai = tw.active_pane;
-                    let (_, _, pw, ph) = rects.get(ai).copied().unwrap_or((0., 0., 0., 0.));
-                    let vis_rows = (ph as usize / tw.renderer.cell_height).max(1);
-                    let vo = tw.panes[ai].terminal.state.viewport_offset as i64;
-                    let (mx, _) = tw.cursor_pos;
-                    let cw = tw.renderer.cell_width as f64;
-                    let vis_cols = (pw as usize / tw.renderer.cell_width).max(1);
-                    let col = ((mx.max(0.0)) / cw) as usize;
-                    let col = col.min(vis_cols.saturating_sub(1));
-                    let edge_row = if dir > 0 {
-                        -vo
-                    } else {
-                        vis_rows as i64 - 1 - vo
-                    };
-                    let c = (edge_row, col);
-                    tw.panes[ai].selection = if c != anchor {
-                        Some(Selection {
-                            start: anchor,
-                            end: c,
-                        })
-                    } else {
-                        None
-                    };
-                }
+            if tw.autoscroll_selection() {
                 tw.window.request_redraw();
                 earliest_deadline = earliest_deadline.min(now + SCROLL_PERIOD);
+            }
+            if let Some(deadline) = tw.ui_tick(now) {
+                earliest_deadline = earliest_deadline.min(deadline);
             }
 
             let next_blink = tw.last_blink + BLINK_PERIOD;
@@ -3189,6 +2868,7 @@ impl ApplicationHandler<AppEvent> for App {
                 let active_pane_id = tw.active().id;
                 let mut input_changed = false;
                 let mut title_changed = false;
+                let mut events = Vec::new();
                 if let Some(pane) = tw.panes.iter_mut().find(|p| p.id == pane_id) {
                     pane.pty_output.drain_into(&mut pane.pty_scratch);
                     if pane.pty_scratch.is_empty() {
@@ -3208,20 +2888,26 @@ impl ApplicationHandler<AppEvent> for App {
                     if scrolled > 0 {
                         if scrolled > 10_000 {
                             pane.selection = None;
-                        } else if let Some(selection) = &mut pane.selection {
-                            selection.start.0 -= scrolled as i64;
-                            selection.end.0 -= scrolled as i64;
-                            if selection.start.0 < -(pane.terminal.state.scrollback.len() as i64) {
-                                pane.selection = None;
-                            }
+                        } else if let Some(selection) = pane.selection {
+                            let shifted = selection.scrolled(scrolled as i64);
+                            let oldest = -(pane.terminal.state.scrollback.len() as i64);
+                            pane.selection = (shifted.top_row() >= oldest).then_some(shifted);
                         }
                         if active_pane_id == pane_id
                             && let Some(anchor) = &mut tw.sel_anchor
                         {
                             anchor.0 -= scrolled.min(10_001) as i64;
                         }
+                        if let Some((id, cell)) = &mut tw.last_click
+                            && *id == pane_id
+                        {
+                            cell.0 -= scrolled.min(10_001) as i64;
+                        }
                     }
-                    if !is_focused || active_pane_id != pane_id {
+                    if (!is_focused || active_pane_id != pane_id)
+                        && !tw.broadcast
+                        && pane.resized_at.elapsed() >= RESIZE_REDRAW
+                    {
                         pane.activity = true;
                     }
                     let sync_after = pane.terminal.state.sync_output;
@@ -3239,6 +2925,7 @@ impl ApplicationHandler<AppEvent> for App {
                         clipboard_payload.as_deref().unwrap_or(""),
                     );
                     (input_changed, title_changed) = pane.terminal.state.take_ui_changes();
+                    events = pane.terminal.state.take_events();
                     for response in responses {
                         pane.write(&response);
                     }
@@ -3268,6 +2955,9 @@ impl ApplicationHandler<AppEvent> for App {
                 {
                     tw.window.request_redraw();
                 }
+                if !events.is_empty() {
+                    self.handle_terminal_events(window_id, pane_id, events);
+                }
             }
             AppEvent::PtyExit { pane_id } => {
                 let window_id = match self.pane_to_window.get(&pane_id).copied() {
@@ -3280,18 +2970,11 @@ impl ApplicationHandler<AppEvent> for App {
                         Some(w) => w,
                         None => return,
                     };
-                    if let Some(pos) = tw.panes.iter().position(|p| p.id == pane_id) {
+                    if tw.panes.iter().any(|p| p.id == pane_id) {
                         if tw.panes.len() == 1 {
                             true
                         } else {
-                            tw.panes.remove(pos);
-                            tw.active_pane = tw.active_pane.min(tw.panes.len() - 1);
-                            tw.split = None;
-                            let size = tw.window.inner_size();
-                            tw.on_resize(size.width, size.height);
-                            tw.update_ghost();
-                            tw.sync_title();
-                            tw.window.request_redraw();
+                            tw.remove_pane(pane_id);
                             false
                         }
                     } else {
@@ -3446,250 +3129,6 @@ fn paste_from_clipboard() -> String {
         .unwrap_or_default()
 }
 
-// ── Shell environment setup ───────────────────────────────────────────────────
-
-/// POSIX single-quote escape a string for safe embedding between `'...'` in shell.
-/// Every `'` in the value becomes `'\''` (end quote, escaped quote, reopen quote).
-fn sh_sq_escape(s: &str) -> String {
-    s.replace('\'', "'\\''")
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct ShellTools {
-    term: Option<PathBuf>,
-    tcat: Option<PathBuf>,
-    tdiff: Option<PathBuf>,
-    tjson: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ShellBootstrapFiles {
-    zshenv: String,
-    zshrc: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ShellEnvPlan {
-    files: ShellBootstrapFiles,
-    env: Vec<(String, String)>,
-}
-
-fn discover_shell_tools(exe_dir: Option<&Path>) -> ShellTools {
-    let Some(exe_dir) = exe_dir else {
-        return ShellTools::default();
-    };
-    let tool = |name: &str| {
-        let path = exe_dir.join(name);
-        path.exists().then_some(path)
-    };
-    ShellTools {
-        term: tool("term"),
-        tcat: tool("tcat"),
-        tdiff: tool("tdiff"),
-        tjson: tool("tjson"),
-    }
-}
-
-fn build_shell_bootstrap_files(home: &str, tools: &ShellTools) -> ShellBootstrapFiles {
-    let home = sh_sq_escape(home);
-    let zshenv = format!("[ -f '{home}/.zshenv' ] && source '{home}/.zshenv'\n");
-
-    let cat_fn = match tools.tcat.as_ref() {
-        Some(path) => format!(
-            "_TCAT='{}'\nfunction cat() {{\n  if [[ -t 1 ]] && [ $# -eq 1 ] && [ -f \"$1\" ]; then\n    \"$_TCAT\" \"$1\"\n  else\n    command cat \"$@\"\n  fi\n}}\n",
-            sh_sq_escape(&path.display().to_string())
-        ),
-        None => String::new(),
-    };
-    let diff_fn = match tools.tdiff.as_ref() {
-        Some(path) => format!(
-            "export GIT_PAGER='{}'\nexport GIT_COLOR_UI=never\n",
-            sh_sq_escape(&path.display().to_string())
-        ),
-        None => String::new(),
-    };
-    let json_fn = match tools.tjson.as_ref() {
-        Some(path) => format!(
-            "_TJSON='{}'\nfunction json() {{ \"$_TJSON\" \"$@\"; }}\n",
-            sh_sq_escape(&path.display().to_string())
-        ),
-        None => String::new(),
-    };
-    // Default `git log` to `--reverse` so the most recent commit lands closest
-    // to the prompt and scrolling up walks backward in time. Skip the
-    // rewrite when the user already specified an ordering flag, and ignore
-    // anything but the bare `git log ...` form — `command git log ...` is
-    // always the escape hatch.
-    let git_fn = r#"function git() {
-  if [[ "$1" == "log" ]]; then
-    local arg
-    for arg in "$@"; do
-      case "$arg" in --reverse|--no-reverse|--topo-order|--date-order|--author-date-order)
-        command git "$@"
-        return $?
-      ;;
-      esac
-    done
-    shift
-    command git log --reverse "$@"
-  else
-    command git "$@"
-  fi
-}
-"#;
-    let suggest_extra_candidates = format!(
-        "{}{}",
-        if tools.tcat.is_some() {
-            "        print -rl -- cat\n"
-        } else {
-            ""
-        },
-        if tools.tjson.is_some() {
-            "        print -rl -- json\n"
-        } else {
-            ""
-        }
-    );
-    let command_not_found_fn = match tools.term.as_ref() {
-        Some(path) => format!(
-            "_TERM_SELF='{}'\n\
-             function command_not_found_handler() {{\n\
-               emulate -L zsh\n\
-               local cmd=\"$1\"\n\
-               shift\n\
-               print -u2 -- \"zsh: command not found: $cmd\"\n\
-               if [[ -x \"$_TERM_SELF\" ]]; then\n\
-                 local -a suggestions\n\
-                 suggestions=(${{(@f)$({{\n\
-        print -rl -- ${{(k)commands}}\n\
-        print -rl -- ${{(k)builtins}}\n\
-{suggest_extra_candidates}      }} | LC_ALL=C sort -u | \"$_TERM_SELF\" __suggest_command \"$cmd\" 2>/dev/null)}})\n\
-                 if (( ${{#suggestions[@]}} > 0 )); then\n\
-                   print -u2 -- 'Did you mean:'\n\
-                   local suggestion\n\
-                   for suggestion in $suggestions; do\n\
-                     print -u2 -- \"  $suggestion\"\n\
-                   done\n\
-                   local -a retry_words\n\
-                   retry_words=(\"${{suggestions[1]}}\" \"$@\")\n\
-                   local retry_display=\"${{(j: :)retry_words}}\"\n\
-                   if read -q \"reply?try '$retry_display'? y/n \"; then\n\
-                     print -u2\n\
-                     \"$retry_words[@]\"\n\
-                     return $?\n\
-                   fi\n\
-                   print -u2\n\
-                 fi\n\
-               fi\n\
-               return 127\n\
-             }}\n",
-            sh_sq_escape(&path.display().to_string())
-        ),
-        None => String::new(),
-    };
-
-    let zle_hooks = r#"
-_term_buf_report() { printf '\033]9002;%d;%s\033\\' "$CURSOR" "$BUFFER"; }
-_term_preexec_clear() { printf '\033]9002;0;\033\\'; }
-_term_command_start() { printf '\033]133;C\033\\'; }
-_term_command_end() { printf '\033]133;D;%d\033\\' "$?"; }
-_term_chpwd() { printf '\033]7;file://%s%s\033\\' "$HOST" "$PWD"; }
-# Dynamic tab titles: CWD at prompt, command name while running
-_term_title_precmd() {
-    local dir="${PWD/#$HOME/~}"
-    printf '\033]0;%s\033\\' "$dir"
-}
-_term_title_preexec() {
-    # Show just the first word (command name) to keep it compact
-    printf '\033]0;%s\033\\' "${1%% *}"
-}
-if autoload -Uz add-zle-hook-widget 2>/dev/null && (( ${+functions[add-zle-hook-widget]} )); then
-    add-zle-hook-widget zle-line-pre-redraw _term_buf_report
-fi
-preexec_functions+=( _term_preexec_clear _term_command_start _term_title_preexec )
-precmd_functions+=( _term_command_end _term_title_precmd )
-chpwd_functions+=( _term_chpwd )
-_term_chpwd
-_term_title_precmd
-# Case-insensitive tab completion (e.g. c<TAB> completes Cargo.toml)
-autoload -Uz compinit && compinit -C
-zstyle ':completion:*' matcher-list 'm:{a-zA-Z}={A-Za-z}'
-"#;
-    let prompt_setup = concat!(
-        "setopt PROMPT_SUBST\n",
-        "_term_jj() { (( ${+functions[jj_prompt]} )) && jj_prompt; }\n",
-        "PROMPT=\"%{\x1b[38;2;137;180;250m%}%~%{\x1b[0m%} $(_term_jj)%{\x1b[38;2;203;166;247m%}\u{276F}%{\x1b[0m%} \"\n",
-    );
-    let zshrc = format!(
-        "ZDOTDIR='{home}'\n\
-         [ -f '{home}/.zprofile' ] && source '{home}/.zprofile'\n\
-         [ -f '{home}/.zshrc' ] && source '{home}/.zshrc'\n\
-         {cat_fn}{diff_fn}{json_fn}{git_fn}{command_not_found_fn}{zle_hooks}{prompt_setup}"
-    );
-
-    ShellBootstrapFiles { zshenv, zshrc }
-}
-
-fn build_shell_env_plan(
-    home: &str,
-    tools: &ShellTools,
-    zdotdir: &Path,
-    has_lang: bool,
-    has_lc_all: bool,
-) -> ShellEnvPlan {
-    let mut env = vec![
-        (
-            "ZDOTDIR".to_string(),
-            zdotdir.to_string_lossy().into_owned(),
-        ),
-        ("TERM_PROGRAM".to_string(), "term".to_string()),
-    ];
-    if !has_lang {
-        env.push(("LANG".to_string(), "en_US.UTF-8".to_string()));
-    }
-    if !has_lc_all {
-        env.push(("LC_ALL".to_string(), "en_US.UTF-8".to_string()));
-    }
-    ShellEnvPlan {
-        files: build_shell_bootstrap_files(home, tools),
-        env,
-    }
-}
-
-fn write_shell_bootstrap_files(zdotdir: &Path, files: &ShellBootstrapFiles) -> std::io::Result<()> {
-    std::fs::create_dir_all(zdotdir)?;
-    std::fs::write(zdotdir.join(".zshenv"), &files.zshenv)?;
-    std::fs::write(zdotdir.join(".zshrc"), &files.zshrc)?;
-    Ok(())
-}
-
-fn setup_shell_env(cmd: &mut CommandBuilder) -> Vec<(String, String)> {
-    let home = match std::env::var("HOME") {
-        Ok(h) => h,
-        Err(_) => return Vec::new(),
-    };
-
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-    let tools = discover_shell_tools(exe_dir.as_deref());
-    let zdotdir = std::env::temp_dir().join(format!("term_zsh_{}", std::process::id()));
-    let plan = build_shell_env_plan(
-        &home,
-        &tools,
-        &zdotdir,
-        std::env::var("LANG").is_ok(),
-        std::env::var("LC_ALL").is_ok(),
-    );
-    if write_shell_bootstrap_files(&zdotdir, &plan.files).is_err() {
-        return Vec::new();
-    }
-    for (key, value) in &plan.env {
-        cmd.env(key, value);
-    }
-    plan.env
-}
-
 fn maybe_run_helper_mode() -> Option<i32> {
     let mut args = std::env::args();
     let _exe = args.next();
@@ -3759,7 +3198,6 @@ mod tests {
     use super::*;
     use crate::terminal::{Terminal, TerminalState};
     use std::sync::mpsc;
-    use tempfile::TempDir;
 
     #[test]
     fn pty_output_coalesces_wakes_until_drained() {
@@ -3794,36 +3232,6 @@ mod tests {
         assert_eq!(drained.len(), PTY_OUTPUT_MAX_BYTES);
         assert!(received.recv_timeout(Duration::from_secs(1)).unwrap());
         writer.join().unwrap();
-    }
-
-    #[test]
-    fn copied_soft_wrapped_rows_join_without_newline() {
-        let mut terminal = Terminal::new(4, 3);
-        terminal.process(b"abcdef");
-        assert_eq!(
-            selection_text_for_range(&terminal.state, (0, 0, 1, 1)),
-            "abcdef"
-        );
-    }
-
-    #[test]
-    fn copied_hard_line_break_is_preserved() {
-        let mut terminal = Terminal::new(4, 3);
-        terminal.process(b"ab\r\ncd");
-        assert_eq!(
-            selection_text_for_range(&terminal.state, (0, 0, 1, 1)),
-            "ab\ncd"
-        );
-    }
-
-    #[test]
-    fn copied_wide_character_has_no_continuation_space() {
-        let mut terminal = Terminal::new(6, 2);
-        terminal.process("a界b".as_bytes());
-        assert_eq!(
-            selection_text_for_range(&terminal.state, (0, 0, 0, 3)),
-            "a界b"
-        );
     }
 
     /// Write `text` into row 0 of a freshly-created state.
@@ -4136,34 +3544,6 @@ mod tests {
         assert!(enc.ends_with("=="), "got: {enc}");
     }
 
-    // ── sh_sq_escape ──────────────────────────────────────────────────────────
-
-    #[test]
-    fn sh_sq_escape_plain_path_unchanged() {
-        assert_eq!(sh_sq_escape("/Users/alice/.zshrc"), "/Users/alice/.zshrc");
-    }
-
-    #[test]
-    fn sh_sq_escape_quote_in_path_becomes_posix_escaped() {
-        // O'Brien → O'\''Brien  (end-quote, backslash-quote, reopen-quote)
-        assert_eq!(sh_sq_escape("O'Brien"), "O'\\''Brien");
-    }
-
-    #[test]
-    fn sh_sq_escape_multiple_quotes() {
-        assert_eq!(sh_sq_escape("it's a 'test'"), "it'\\''s a '\\''test'\\''");
-    }
-
-    #[test]
-    fn sh_sq_escape_empty_string_unchanged() {
-        assert_eq!(sh_sq_escape(""), "");
-    }
-
-    #[test]
-    fn sh_sq_escape_only_quote_becomes_escaped() {
-        assert_eq!(sh_sq_escape("'"), "'\\''");
-    }
-
     #[test]
     fn saved_window_geometry_uses_physical_size_and_position() {
         let saved = session::SavedWindow {
@@ -4174,6 +3554,7 @@ mod tests {
             split: None,
             panes: Vec::new(),
             active_pane: 0,
+            layout: None,
         };
         let attrs = terminal_window_attributes(Some(&saved));
         assert_eq!(
@@ -4200,6 +3581,7 @@ mod tests {
             split: None,
             panes: Vec::new(),
             active_pane: 0,
+            layout: None,
         };
         let attrs = terminal_window_attributes(Some(&saved));
         assert_eq!(
@@ -4502,21 +3884,6 @@ mod tests {
     // ── Bracketed paste ────────────────────────────────────────────────────────
 
     #[test]
-    fn wrap_bracketed_paste_passthrough_when_disabled() {
-        assert_eq!(wrap_bracketed_paste(b"hello", false), b"hello");
-    }
-
-    #[test]
-    fn wrap_bracketed_paste_adds_wrappers_when_enabled() {
-        assert_eq!(
-            wrap_bracketed_paste(b"hello", true),
-            b"\x1b[200~hello\x1b[201~"
-        );
-    }
-
-    // ── URL opening guard ──────────────────────────────────────────────────────
-
-    #[test]
     fn should_open_url_allows_only_http_and_https() {
         assert!(should_open_url("http://example.com"));
         assert!(should_open_url("https://example.com"));
@@ -4588,6 +3955,38 @@ mod tests {
             mouse_wheel_action(&term.state, 3, None),
             MouseWheelAction::LocalViewport(3)
         );
+    }
+
+    #[test]
+    fn horizontal_wheel_reports_only_reach_mouse_tracking_programs() {
+        let mut state = TerminalState::new(80, 24);
+        assert_eq!(
+            mouse_horizontal_action(&state, 2, Some((3, 4))),
+            MouseWheelAction::None
+        );
+        state.mouse_tracking = true;
+        state.mouse_sgr = true;
+        assert_eq!(
+            mouse_horizontal_action(&state, 2, Some((3, 4))),
+            MouseWheelAction::PtyWrites(vec![b"\x1b[<66;5;4M".to_vec(); 2])
+        );
+        assert_eq!(
+            mouse_horizontal_action(&state, -1, Some((0, 0))),
+            MouseWheelAction::PtyWrites(vec![b"\x1b[<67;1;1M".to_vec()])
+        );
+        assert_eq!(
+            mouse_horizontal_action(&state, 0, Some((0, 0))),
+            MouseWheelAction::None
+        );
+    }
+
+    #[test]
+    fn horizontal_pixel_scrolling_accumulates_whole_cells() {
+        let mut frac = 0.0;
+        let delta = MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(6.0, 0.0));
+        assert_eq!(mouse_wheel_cols(&delta, 10, &mut frac), 0);
+        assert_eq!(mouse_wheel_cols(&delta, 10, &mut frac), 1);
+        assert!((frac - 0.2).abs() < 1e-9);
     }
 
     #[test]
@@ -4665,119 +4064,6 @@ mod tests {
         );
         assert!(state.pending_responses.is_empty());
         assert!(!state.osc_52_query);
-    }
-
-    // ── Shell bootstrap helpers ────────────────────────────────────────────────
-
-    #[test]
-    fn discover_shell_tools_finds_existing_neighbors() {
-        let dir = TempDir::new().unwrap();
-        std::fs::write(dir.path().join("term"), b"").unwrap();
-        std::fs::write(dir.path().join("tcat"), b"").unwrap();
-        std::fs::write(dir.path().join("tdiff"), b"").unwrap();
-
-        let tools = discover_shell_tools(Some(dir.path()));
-        assert_eq!(tools.term, Some(dir.path().join("term")));
-        assert_eq!(tools.tcat, Some(dir.path().join("tcat")));
-        assert_eq!(tools.tdiff, Some(dir.path().join("tdiff")));
-        assert_eq!(tools.tjson, None);
-    }
-
-    #[test]
-    fn build_shell_bootstrap_files_include_aliases_hooks_and_escaping() {
-        let tools = ShellTools {
-            term: Some(PathBuf::from("/tmp/O'Brien/bin/term")),
-            tcat: Some(PathBuf::from("/tmp/O'Brien/bin/tcat")),
-            tdiff: Some(PathBuf::from("/tmp/O'Brien/bin/tdiff")),
-            tjson: Some(PathBuf::from("/tmp/O'Brien/bin/tjson")),
-        };
-
-        let files = build_shell_bootstrap_files("/Users/O'Brien", &tools);
-        assert!(files.zshenv.contains("[ -f '/Users/O'\\''Brien/.zshenv' ]"));
-        assert!(
-            files
-                .zshrc
-                .contains("_TERM_SELF='/tmp/O'\\''Brien/bin/term'")
-        );
-        assert!(files.zshrc.contains("_TCAT='/tmp/O'\\''Brien/bin/tcat'"));
-        assert!(
-            files
-                .zshrc
-                .contains("export GIT_PAGER='/tmp/O'\\''Brien/bin/tdiff'")
-        );
-        assert!(files.zshrc.contains("_TJSON='/tmp/O'\\''Brien/bin/tjson'"));
-        assert!(files.zshrc.contains("function cat()"));
-        assert!(
-            files
-                .zshrc
-                .contains("if [[ -t 1 ]] && [ $# -eq 1 ] && [ -f \"$1\" ]")
-        );
-        assert!(files.zshrc.contains("function json()"));
-        assert!(files.zshrc.contains("function git()"));
-        assert!(files.zshrc.contains("command git log --reverse"));
-        assert!(files.zshrc.contains("function command_not_found_handler()"));
-        assert!(files.zshrc.contains("__suggest_command \"$cmd\""));
-        assert!(
-            files
-                .zshrc
-                .contains("retry_words=(\"${suggestions[1]}\" \"$@\")")
-        );
-        assert!(
-            files
-                .zshrc
-                .contains("read -q \"reply?try '$retry_display'? y/n \"")
-        );
-        assert!(files.zshrc.contains("\"$retry_words[@]\""));
-        assert!(
-            files
-                .zshrc
-                .contains("add-zle-hook-widget zle-line-pre-redraw _term_buf_report")
-        );
-        assert!(files.zshrc.contains(
-            "preexec_functions+=( _term_preexec_clear _term_command_start _term_title_preexec )"
-        ));
-        assert!(files.zshrc.contains("autoload -Uz compinit && compinit -C"));
-        assert!(files.zshrc.contains("PROMPT=\"%{"));
-    }
-
-    #[test]
-    fn build_shell_env_plan_injects_only_missing_locale_vars() {
-        let plan = build_shell_env_plan(
-            "/Users/alice",
-            &ShellTools::default(),
-            Path::new("/tmp/term-zdotdir"),
-            false,
-            true,
-        );
-        assert!(
-            plan.env
-                .contains(&(String::from("ZDOTDIR"), String::from("/tmp/term-zdotdir")))
-        );
-        assert!(
-            plan.env
-                .contains(&(String::from("TERM_PROGRAM"), String::from("term")))
-        );
-        assert!(
-            plan.env
-                .contains(&(String::from("LANG"), String::from("en_US.UTF-8")))
-        );
-        assert!(!plan.env.iter().any(|(k, _)| k == "LC_ALL"));
-    }
-
-    #[test]
-    fn write_shell_bootstrap_files_persists_expected_contents() {
-        let dir = TempDir::new().unwrap();
-        let files = build_shell_bootstrap_files("/Users/alice", &ShellTools::default());
-        write_shell_bootstrap_files(dir.path(), &files).unwrap();
-
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join(".zshenv")).unwrap(),
-            files.zshenv
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join(".zshrc")).unwrap(),
-            files.zshrc
-        );
     }
 
     #[test]
