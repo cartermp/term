@@ -342,7 +342,8 @@ fn tjson_pty_mode_uses_env_dimensions_for_pty_size() {
 fn tjson_pty_mode_sets_utf8_locale() {
     let output = run_bin(
         "tjson",
-        &["/bin/sh", "-lc", "printf '%s\n' \"$LANG|$LC_ALL\""],
+        // Not a login shell: system profiles may set their own locale.
+        &["/bin/sh", "-c", "printf '%s\n' \"$LANG|$LC_ALL\""],
         None,
         None,
     );

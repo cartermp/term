@@ -26,9 +26,12 @@ impl Session {
             return None;
         }
         let home = tempfile::tempdir().unwrap();
-        let zdotdir = home.path().join("zdotdir");
+        // macOS temp directories sit behind a symlink; zsh only shortens the
+        // prompt to `~` when HOME matches the resolved working directory.
+        let home_path = home.path().canonicalize().unwrap();
+        let zdotdir = home_path.join("zdotdir");
         let plan = build_shell_env_plan(
-            home.path().to_str().unwrap(),
+            home_path.to_str().unwrap(),
             &ShellTools::default(),
             &zdotdir,
             true,
@@ -46,11 +49,11 @@ impl Session {
         let mut command = CommandBuilder::new("zsh");
         command.arg("-l");
         command.env_clear();
-        command.env("HOME", home.path());
+        command.env("HOME", &home_path);
         command.env("PATH", std::env::var("PATH").unwrap_or_default());
         command.env("TERM", "xterm-256color");
         command.env("LANG", "C.UTF-8");
-        command.cwd(home.path());
+        command.cwd(&home_path);
         for (key, value) in &plan.env {
             command.env(key, value);
         }
