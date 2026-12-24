@@ -1,6 +1,8 @@
 use crate::config::*;
 use crate::fonts::{FontBook, Glyph, Style};
+use crate::scrollbar::Scrollbar;
 use crate::terminal::TerminalState;
+use crate::ui::Overlay;
 use bytemuck::{Pod, Zeroable};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -279,6 +281,11 @@ fn background_clear_color(appearance: BackgroundAppearance) -> wgpu::Color {
     }
 }
 
+pub fn rgb_a(r: u8, g: u8, b: u8, alpha: f32) -> [f32; 4] {
+    let [r, g, b, _] = rgb_f(r, g, b);
+    [r, g, b, alpha]
+}
+
 pub fn rgb_f(r: u8, g: u8, b: u8) -> [f32; 4] {
     [r as f32 / 255., g as f32 / 255., b as f32 / 255., 1.]
 }
@@ -534,6 +541,77 @@ fn is_block_char(c: char) -> bool {
 
 // ── PaneView ─────────────────────────────────────────────────────────────────
 
+/// A selected region in viewport coordinates. Block selections cover the
+/// rectangle between the two corners instead of flowing across lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewSelection {
+    pub r0: usize,
+    pub c0: usize,
+    pub r1: usize,
+    pub c1: usize,
+    pub block: bool,
+}
+
+impl ViewSelection {
+    pub fn contains(&self, row: usize, col: usize) -> bool {
+        if row < self.r0 || row > self.r1 {
+            return false;
+        }
+        if self.block {
+            return col >= self.c0.min(self.c1) && col <= self.c0.max(self.c1);
+        }
+        !(row == self.r0 && col < self.c0) && !(row == self.r1 && col > self.c1)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HighlightKind {
+    Match,
+    Current,
+}
+
+/// A search match in viewport coordinates; `c1` is exclusive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Highlight {
+    pub row: usize,
+    pub c0: usize,
+    pub c1: usize,
+    pub kind: HighlightKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkKind {
+    Prompt,
+    Running,
+    Success,
+    Failure,
+}
+
+impl MarkKind {
+    fn color(self) -> [f32; 4] {
+        match self {
+            MarkKind::Prompt => rgb_f(0x82, 0xaa, 0xff),
+            MarkKind::Running => rgb_f(0xf0, 0xc6, 0x74),
+            MarkKind::Success => rgb_f(0x5a, 0xf7, 0x8e),
+            MarkKind::Failure => rgb_f(0xe0, 0x52, 0x52),
+        }
+    }
+}
+
+/// A prompt row with the state of the command typed at it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarkView {
+    pub row: usize,
+    pub kind: MarkKind,
+}
+
+/// A coloured tick on the scrollbar track (`grid_row` < 0 is scrollback).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScrollTick {
+    pub grid_row: i64,
+    pub rgb: [u8; 3],
+}
+
 /// A single terminal pane to be drawn within the surface.
 pub struct PaneView<'a> {
     pub label: Option<&'a str>,
@@ -543,9 +621,16 @@ pub struct PaneView<'a> {
     pub height: f32,
     pub state: &'a crate::terminal::TerminalState,
     pub show_cursor: bool,
+    /// Draw an unfilled cursor box (inactive pane or unfocused window).
+    pub hollow_cursor: bool,
     pub ghost: Option<&'a str>,
-    pub selection: Option<(usize, usize, usize, usize)>,
+    pub selection: Option<ViewSelection>,
     pub url_underlines: &'a [(usize, usize, usize)],
+    pub highlights: &'a [Highlight],
+    pub marks: &'a [MarkView],
+    pub ticks: &'a [ScrollTick],
+    /// The pointer is over, or dragging, the scrollbar.
+    pub scrollbar_active: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -557,8 +642,12 @@ struct StaticPaneKey {
     rows: usize,
     cols: usize,
     bounds: [u32; 4],
-    selection: Option<(usize, usize, usize, usize)>,
+    selection: Option<ViewSelection>,
     url_underlines: Vec<(usize, usize, usize)>,
+    highlights: Vec<Highlight>,
+    marks: Vec<MarkView>,
+    ticks: Vec<ScrollTick>,
+    scrollbar_active: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -594,6 +683,10 @@ impl StaticFrameKey {
                         ]
                     && cached.selection == pane.selection
                     && cached.url_underlines.as_slice() == pane.url_underlines
+                    && cached.highlights.as_slice() == pane.highlights
+                    && cached.marks.as_slice() == pane.marks
+                    && cached.ticks.as_slice() == pane.ticks
+                    && cached.scrollbar_active == pane.scrollbar_active
             })
             && self.dividers.len() == dividers.len()
             && self
@@ -630,6 +723,10 @@ impl StaticFrameKey {
                     ],
                     selection: pane.selection,
                     url_underlines: pane.url_underlines.to_vec(),
+                    highlights: pane.highlights.to_vec(),
+                    marks: pane.marks.to_vec(),
+                    ticks: pane.ticks.to_vec(),
+                    scrollbar_active: pane.scrollbar_active,
                 })
                 .collect(),
             dividers: dividers
@@ -828,6 +925,11 @@ impl RendererShared {
         shared
     }
 
+    /// The font has this glyph and it draws nothing (space, NBSP, ...).
+    fn is_blank(&self, glyph: Glyph) -> bool {
+        glyph.id != 0 && self.fonts.lock().unwrap().is_blank(glyph)
+    }
+
     /// Ensure OpenType glyph `id` is in the shared atlas. Returns the entry,
     /// or `None` if the glyph is missing or invisible (id 0, zero-size bitmap).
     fn ensure_glyph(&self, glyph: Glyph) -> Option<AtlasEntry> {
@@ -964,6 +1066,13 @@ pub struct Renderer {
     /// frame stay cached and resident in the GPU buffers.
     dynamic_glyphs: Vec<GlyphInst>,
     dynamic_fg_rects: Vec<RectInst>,
+    /// Block cursor (and the character redrawn on it) sits above all
+    /// decorations but below transient overlays.
+    cursor_rects: Vec<RectInst>,
+    cursor_glyphs: Vec<GlyphInst>,
+    overlay_under: Vec<RectInst>,
+    overlay_glyphs: Vec<GlyphInst>,
+    overlay_over: Vec<RectInst>,
     static_frame_key: Option<StaticFrameKey>,
 
     background: BackgroundAppearance,
@@ -1036,6 +1145,11 @@ impl Renderer {
             fg_rects: Vec::new(),
             dynamic_glyphs: Vec::new(),
             dynamic_fg_rects: Vec::new(),
+            cursor_rects: Vec::new(),
+            cursor_glyphs: Vec::new(),
+            overlay_under: Vec::new(),
+            overlay_glyphs: Vec::new(),
+            overlay_over: Vec::new(),
             static_frame_key: None,
             background,
         }
@@ -1138,6 +1252,10 @@ impl Renderer {
 
     fn glyph_instance(&self, glyph: Glyph, px: f32, py: f32, fg: [f32; 4]) -> Option<GlyphInst> {
         let entry = self.shared.ensure_glyph(glyph).or_else(|| {
+            // Spaces rasterize to nothing: that is not a missing glyph.
+            if self.shared.is_blank(glyph) {
+                return None;
+            }
             let replacement = self.shared.fonts.lock().unwrap().replacement();
             self.shared.ensure_glyph(replacement)
         });
@@ -1189,6 +1307,35 @@ impl Renderer {
             .resolve(c, Style::default());
         if let Some(instance) = self.glyph_instance(glyph, px, py, fg) {
             self.dynamic_glyphs.push(instance);
+        }
+    }
+
+    fn emit_overlay_char(&mut self, c: char, px: f32, py: f32, fg: [f32; 4]) {
+        let glyph = self
+            .shared
+            .fonts
+            .lock()
+            .unwrap()
+            .resolve(c, Style::default());
+        if let Some(instance) = self.glyph_instance(glyph, px, py, fg) {
+            self.overlay_glyphs.push(instance);
+        }
+    }
+
+    fn push_cursor_glyphs(&mut self, cell: crate::terminal::Cell, px: f32, py: f32, fg: [f32; 4]) {
+        if cell.c == ' ' || cell.c == '\0' || is_block_char(cell.c) {
+            return;
+        }
+        let style = Style {
+            bold: cell.attrs.bold,
+            italic: cell.attrs.italic,
+        };
+        let chars = std::iter::once(cell.c).chain(cell.combining_chars().iter().copied());
+        for c in chars {
+            let glyph = self.shared.fonts.lock().unwrap().resolve(c, style);
+            if let Some(instance) = self.glyph_instance(glyph, px, py, fg) {
+                self.cursor_glyphs.push(instance);
+            }
         }
     }
 
@@ -1382,6 +1529,7 @@ impl Renderer {
         surface_h: u32,
         panes: &[PaneView<'_>],
         dividers: &[(f32, f32, f32, f32)],
+        overlay: &Overlay,
     ) {
         let bw = surface_w as f32;
         let bh = surface_h as f32;
@@ -1441,15 +1589,9 @@ impl Renderer {
                             std::mem::swap(&mut fg_color, &mut bg_color);
                         }
 
-                        let selected = if let Some((r0, c0, r1, c1)) = pane.selection {
-                            row >= r0
-                                && row <= r1
-                                && !(row == r0 && col < c0)
-                                && !(row == r1 && col > c1)
-                                && col >= gutter
-                        } else {
-                            false
-                        };
+                        let selected = pane
+                            .selection
+                            .is_some_and(|sel| sel.contains(row, col) && col >= gutter);
 
                         let px = ox + col as f32 * cw;
                         let py = oy + row as f32 * ch;
@@ -1506,6 +1648,41 @@ impl Renderer {
                     }
                 }
 
+                // ── Search highlights (translucent, under the glyphs) ─────────────────
+                for highlight in pane.highlights {
+                    if highlight.row >= vis_rows || highlight.c0 >= vis_cols {
+                        continue;
+                    }
+                    let color = match highlight.kind {
+                        HighlightKind::Match => rgb_a(0xf0, 0xc6, 0x74, 0.32),
+                        HighlightKind::Current => rgb_a(0xf0, 0xa0, 0x30, 0.62),
+                    };
+                    let x0 = ox + highlight.c0 as f32 * cw;
+                    let x1 = ox + highlight.c1.min(vis_cols) as f32 * cw;
+                    push_rect(
+                        &mut self.bg_rects,
+                        x0,
+                        oy + highlight.row as f32 * ch,
+                        x1 - x0,
+                        ch,
+                        color,
+                    );
+                }
+
+                // ── Prompt gutter marks ───────────────────────────────────────────────
+                for mark in pane.marks {
+                    if mark.row < vis_rows {
+                        push_rect(
+                            &mut self.fg_rects,
+                            ox,
+                            oy + mark.row as f32 * ch + 1.0,
+                            2.0,
+                            ch - 2.0,
+                            mark.kind.color(),
+                        );
+                    }
+                }
+
                 // ── URL underlines ────────────────────────────────────────────────────
                 if !pane.url_underlines.is_empty() {
                     let u_col = rgb_f(0x58, 0x9a, 0xdd);
@@ -1521,27 +1698,46 @@ impl Renderer {
                 }
 
                 // ── Scrollbar ─────────────────────────────────────────────────────────
-                let sb_total = pane.state.scrollback.len();
+                let sb_total = if pane.state.is_alt_screen() {
+                    0
+                } else {
+                    pane.state.scrollback.len()
+                };
                 if sb_total > 0 {
-                    let total = sb_total + pane.state.rows;
-                    let ph_u = pane.height as usize;
-                    let thumb_h = ((ph_u * vis_rows) / total).max(8).min(ph_u);
-                    let view_top = sb_total.saturating_sub(pane.state.viewport_offset);
-                    let thumb_y = oy + (view_top * (ph_u - thumb_h)) as f32 / total.max(1) as f32;
-                    let bar_x = ox + pane.width - 3.;
-                    let track = rgb_f(0x2a, 0x2a, 0x2a);
-                    let thumb = if pane.state.is_scrolled_back() {
+                    let bar =
+                        Scrollbar::new(pane.height, vis_rows, sb_total, pane.state.viewport_offset);
+                    let bar_w = if pane.scrollbar_active { 6. } else { 3. };
+                    let bar_x = ox + pane.width - bar_w - 1.;
+                    let track = if pane.scrollbar_active {
+                        rgb_f(0x30, 0x30, 0x30)
+                    } else {
+                        rgb_f(0x2a, 0x2a, 0x2a)
+                    };
+                    let thumb = if pane.scrollbar_active {
+                        rgb_f(0x88, 0x88, 0x88)
+                    } else if pane.state.is_scrolled_back() {
                         rgb_f(0x66, 0x66, 0x66)
                     } else {
                         rgb_f(0x44, 0x44, 0x44)
                     };
-                    push_rect(&mut self.fg_rects, bar_x, oy, 2., pane.height, track);
+                    push_rect(&mut self.fg_rects, bar_x, oy, bar_w, pane.height, track);
+                    for tick in pane.ticks {
+                        let [r, g, b] = tick.rgb;
+                        push_rect(
+                            &mut self.fg_rects,
+                            bar_x,
+                            oy + bar.tick_y(tick.grid_row),
+                            bar_w,
+                            2.,
+                            rgb_f(r, g, b),
+                        );
+                    }
                     push_rect(
                         &mut self.fg_rects,
                         bar_x,
-                        thumb_y,
-                        2.,
-                        thumb_h as f32,
+                        oy + bar.thumb_top(),
+                        bar_w,
+                        bar.thumb_height(),
                         thumb,
                     );
                 }
@@ -1560,6 +1756,11 @@ impl Renderer {
         // idle cursor-blink frames no longer scan, shape, or upload the grid.
         self.dynamic_glyphs.clear();
         self.dynamic_fg_rects.clear();
+        self.cursor_rects.clear();
+        self.cursor_glyphs.clear();
+        self.overlay_under.clear();
+        self.overlay_glyphs.clear();
+        self.overlay_over.clear();
         for pane in panes {
             let ox = pane.x;
             let oy = pane.y;
@@ -1596,46 +1797,81 @@ impl Renderer {
                 }
             }
 
-            if !pane.state.is_scrolled_back()
-                && pane.show_cursor
+            let cursor_in_view = !pane.state.is_scrolled_back()
                 && pane.state.cursor_visible
                 && pane.state.cursor_row < vis_rows
-                && pane.state.cursor_col < vis_cols
-            {
+                && pane.state.cursor_col < vis_cols;
+            if cursor_in_view && (pane.show_cursor || pane.hollow_cursor) {
                 let px = ox + pane.state.cursor_col as f32 * cw;
                 let py = oy + pane.state.cursor_row as f32 * ch;
-                match pane.state.cursor_shape {
-                    0..=2 => {
-                        push_rect(
-                            &mut self.dynamic_fg_rects,
-                            px,
-                            py,
-                            cw,
-                            ch,
-                            c2f(CURSOR_COLOR),
-                        );
+                let cell = pane
+                    .state
+                    .visual_cell(pane.state.cursor_row, pane.state.cursor_col);
+                let width = if cell.wide { cw * 2. } else { cw };
+                let color = c2f(CURSOR_COLOR);
+                if !pane.show_cursor {
+                    // Unfocused: an outline keeps the text readable.
+                    for (x, y, w, h) in [
+                        (px, py, width, 1.),
+                        (px, py + ch - 1., width, 1.),
+                        (px, py, 1., ch),
+                        (px + width - 1., py, 1., ch),
+                    ] {
+                        push_rect(&mut self.cursor_rects, x, y, w, h, color);
                     }
-                    3 | 4 => {
-                        push_rect(
-                            &mut self.dynamic_fg_rects,
-                            px,
-                            py + ch - 2.,
-                            cw,
-                            2.,
-                            c2f(CURSOR_COLOR),
-                        );
-                    }
-                    _ => {
-                        push_rect(
-                            &mut self.dynamic_fg_rects,
-                            px,
-                            py,
-                            2.,
-                            ch,
-                            c2f(CURSOR_COLOR),
-                        );
+                } else {
+                    match pane.state.cursor_shape {
+                        0..=2 => {
+                            push_rect(&mut self.cursor_rects, px, py, width, ch, color);
+                            // Redraw the covered character in the cell's own
+                            // background so it stays legible on the block.
+                            let bg = if cell.attrs.inverse {
+                                cell.attrs.fg
+                            } else {
+                                cell.attrs.bg
+                            };
+                            self.push_cursor_glyphs(cell, px, py, c2f(bg));
+                        }
+                        3 | 4 => {
+                            push_rect(&mut self.cursor_rects, px, py + ch - 2., width, 2., color);
+                        }
+                        _ => {
+                            push_rect(&mut self.cursor_rects, px, py, 2., ch, color);
+                        }
                     }
                 }
+            }
+        }
+
+        for rect in &overlay.under {
+            push_rect(
+                &mut self.overlay_under,
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                rect.color,
+            );
+        }
+        for rect in &overlay.over {
+            push_rect(
+                &mut self.overlay_over,
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                rect.color,
+            );
+        }
+        for text in &overlay.text {
+            let mut x = text.x;
+            for c in text.text.chars().filter(|c| !c.is_control()) {
+                let width = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+                if width == 0 {
+                    continue;
+                }
+                self.emit_overlay_char(c, x, text.y, text.color);
+                x += width as f32 * cw;
             }
         }
 
@@ -1644,13 +1880,20 @@ impl Renderer {
         let block_count = self.block_rects.len();
         let static_fg_count = self.fg_rects.len();
         let fg_count = static_fg_count + self.dynamic_fg_rects.len();
-        let total_rects = bg_count + block_count + fg_count;
+        let cursor_count = self.cursor_rects.len();
+        let under_count = self.overlay_under.len();
+        let over_count = self.overlay_over.len();
+        let total_rects =
+            bg_count + block_count + fg_count + cursor_count + under_count + over_count;
 
         let old_rect_cap = self.rect_buf_cap;
         self.ensure_rect_buf(total_rects.max(1));
         let old_glyph_cap = self.glyph_buf_cap;
         let static_glyph_count = self.glyphs.len();
-        let glyph_count = static_glyph_count + self.dynamic_glyphs.len();
+        let dynamic_glyph_count = static_glyph_count + self.dynamic_glyphs.len();
+        let cursor_glyph_count = self.cursor_glyphs.len();
+        let overlay_glyph_count = self.overlay_glyphs.len();
+        let glyph_count = dynamic_glyph_count + cursor_glyph_count + overlay_glyph_count;
         self.ensure_glyph_buf(glyph_count.max(1));
         let upload_static_rects = static_dirty || old_rect_cap != self.rect_buf_cap;
         let upload_static_glyphs = static_dirty || old_glyph_cap != self.glyph_buf_cap;
@@ -1676,23 +1919,40 @@ impl Renderer {
                 bytemuck::cast_slice(&self.fg_rects),
             );
         }
-        if !self.dynamic_fg_rects.is_empty() {
-            self.queue.write_buffer(
-                &self.rect_buf,
-                ((bg_count + block_count + static_fg_count) * ri_size) as u64,
-                bytemuck::cast_slice(&self.dynamic_fg_rects),
-            );
+        let mut dynamic_rect_at = bg_count + block_count + static_fg_count;
+        for rects in [
+            &self.dynamic_fg_rects,
+            &self.cursor_rects,
+            &self.overlay_under,
+            &self.overlay_over,
+        ] {
+            if !rects.is_empty() {
+                self.queue.write_buffer(
+                    &self.rect_buf,
+                    (dynamic_rect_at * ri_size) as u64,
+                    bytemuck::cast_slice(rects),
+                );
+            }
+            dynamic_rect_at += rects.len();
         }
         if upload_static_glyphs && !self.glyphs.is_empty() {
             self.queue
                 .write_buffer(&self.glyph_buf, 0, bytemuck::cast_slice(&self.glyphs));
         }
-        if !self.dynamic_glyphs.is_empty() {
-            self.queue.write_buffer(
-                &self.glyph_buf,
-                (static_glyph_count * gi_size) as u64,
-                bytemuck::cast_slice(&self.dynamic_glyphs),
-            );
+        let mut dynamic_glyph_at = static_glyph_count;
+        for glyphs in [
+            &self.dynamic_glyphs,
+            &self.cursor_glyphs,
+            &self.overlay_glyphs,
+        ] {
+            if !glyphs.is_empty() {
+                self.queue.write_buffer(
+                    &self.glyph_buf,
+                    (dynamic_glyph_at * gi_size) as u64,
+                    bytemuck::cast_slice(glyphs),
+                );
+            }
+            dynamic_glyph_at += glyphs.len();
         }
 
         // ── Render pass ───────────────────────────────────────────────────────────
@@ -1717,32 +1977,71 @@ impl Renderer {
                 occlusion_query_set: None,
             });
 
-            pass.set_bind_group(0, &self.uni_bg, &[]);
-            pass.set_pipeline(&self.shared.rect_pipeline);
-
-            if bg_count > 0 {
-                pass.set_vertex_buffer(0, self.rect_buf.slice(..(bg_count * ri_size) as u64));
-                pass.draw(0..4, 0..bg_count as u32);
-            }
-            if block_count > 0 {
-                let start = (bg_count * ri_size) as u64;
-                let end = start + (block_count * ri_size) as u64;
-                pass.set_vertex_buffer(0, self.rect_buf.slice(start..end));
-                pass.draw(0..4, 0..block_count as u32);
-            }
-            if glyph_count > 0 {
-                pass.set_pipeline(&self.shared.glyph_pipeline);
-                pass.set_bind_group(1, &self.shared.atlas_bg, &[]);
-                pass.set_vertex_buffer(0, self.glyph_buf.slice(..(glyph_count * gi_size) as u64));
-                pass.draw(0..4, 0..glyph_count as u32);
-            }
-            if fg_count > 0 {
-                pass.set_pipeline(&self.shared.rect_pipeline);
-                pass.set_bind_group(0, &self.uni_bg, &[]);
-                let start = ((bg_count + block_count) * ri_size) as u64;
-                let end = start + (fg_count * ri_size) as u64;
-                pass.set_vertex_buffer(0, self.rect_buf.slice(start..end));
-                pass.draw(0..4, 0..fg_count as u32);
+            // Back to front: cells, text, decorations, cursor, then overlays.
+            let rect_layers = [
+                (0, bg_count),
+                (bg_count, block_count),
+                (bg_count + block_count, fg_count),
+                (bg_count + block_count + fg_count, cursor_count),
+                (
+                    bg_count + block_count + fg_count + cursor_count,
+                    under_count,
+                ),
+                (
+                    bg_count + block_count + fg_count + cursor_count + under_count,
+                    over_count,
+                ),
+            ];
+            let glyph_layers = [
+                (0, dynamic_glyph_count),
+                (dynamic_glyph_count, cursor_glyph_count),
+                (
+                    dynamic_glyph_count + cursor_glyph_count,
+                    overlay_glyph_count,
+                ),
+            ];
+            // (is_glyph, layer index) in painter's order.
+            let order = [
+                (false, 0),
+                (false, 1),
+                (true, 0),
+                (false, 2),
+                (false, 3),
+                (true, 1),
+                (false, 4),
+                (true, 2),
+                (false, 5),
+            ];
+            for (is_glyph, layer) in order {
+                if is_glyph {
+                    let (first, count) = glyph_layers[layer];
+                    if count == 0 {
+                        continue;
+                    }
+                    pass.set_pipeline(&self.shared.glyph_pipeline);
+                    pass.set_bind_group(0, &self.uni_bg, &[]);
+                    pass.set_bind_group(1, &self.shared.atlas_bg, &[]);
+                    let start = (first * gi_size) as u64;
+                    pass.set_vertex_buffer(
+                        0,
+                        self.glyph_buf
+                            .slice(start..start + (count * gi_size) as u64),
+                    );
+                    pass.draw(0..4, 0..count as u32);
+                } else {
+                    let (first, count) = rect_layers[layer];
+                    if count == 0 {
+                        continue;
+                    }
+                    pass.set_pipeline(&self.shared.rect_pipeline);
+                    pass.set_bind_group(0, &self.uni_bg, &[]);
+                    let start = (first * ri_size) as u64;
+                    pass.set_vertex_buffer(
+                        0,
+                        self.rect_buf.slice(start..start + (count * ri_size) as u64),
+                    );
+                    pass.draw(0..4, 0..count as u32);
+                }
             }
         }
         self.queue.submit(std::iter::once(encoder.finish()));
@@ -1778,6 +2077,11 @@ mod tests {
                 ghost: None,
                 selection: None,
                 url_underlines: &[],
+                highlights: &[],
+                marks: &[],
+                ticks: &[],
+                scrollbar_active: false,
+                hollow_cursor: false,
             };
             StaticFrameKey::new(100, 40, &[pane], &[])
         };
@@ -1793,6 +2097,11 @@ mod tests {
             ghost: None,
             selection: None,
             url_underlines: &[],
+            highlights: &[],
+            marks: &[],
+            ticks: &[],
+            scrollbar_active: false,
+            hollow_cursor: false,
         };
         assert!(!key.matches(100, 40, &[pane], &[]));
     }
@@ -1811,6 +2120,11 @@ mod tests {
             ghost: Some("first"),
             selection: None,
             url_underlines: &[],
+            highlights: &[],
+            marks: &[],
+            ticks: &[],
+            scrollbar_active: false,
+            hollow_cursor: false,
         };
         let first_key = StaticFrameKey::new(100, 40, &[first], &[]);
         let second = PaneView {
@@ -1824,6 +2138,11 @@ mod tests {
             ghost: Some("second"),
             selection: None,
             url_underlines: &[],
+            highlights: &[],
+            marks: &[],
+            ticks: &[],
+            scrollbar_active: false,
+            hollow_cursor: false,
         };
         assert!(first_key.matches(100, 40, &[second], &[]));
     }
@@ -1843,6 +2162,11 @@ mod tests {
                 ghost: None,
                 selection: None,
                 url_underlines: &[],
+                highlights: &[],
+                marks: &[],
+                ticks: &[],
+                scrollbar_active: false,
+                hollow_cursor: false,
             };
             StaticFrameKey::new(100, 40, &[pane], &[])
         };
@@ -1858,6 +2182,11 @@ mod tests {
             ghost: None,
             selection: None,
             url_underlines: &[],
+            highlights: &[],
+            marks: &[],
+            ticks: &[],
+            scrollbar_active: false,
+            hollow_cursor: false,
         };
         assert!(before != StaticFrameKey::new(100, 40, &[pane], &[]));
     }

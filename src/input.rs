@@ -137,6 +137,37 @@ pub fn encode(key: &Key, mods: Modifiers, application_cursor: bool, kitty_flags:
     bytes
 }
 
+/// Left (negative) or right key presses that take the cursor `cells` columns
+/// away inside an edited `line`. Wide characters are one press; the walk stops
+/// at the ends of the line and at embedded newlines.
+pub fn cursor_steps(line: &str, cursor: usize, cells: i64) -> i64 {
+    use unicode_width::UnicodeWidthChar;
+    let chars: Vec<char> = line.chars().collect();
+    let cursor = cursor.min(chars.len());
+    let width = |c: &char| c.width().unwrap_or(0) as i64;
+    let mut left = cells.abs();
+    let mut steps = 0;
+    if cells > 0 {
+        for c in chars[cursor..].iter().take_while(|c| **c != '\n') {
+            left -= width(c);
+            if left < 0 {
+                break;
+            }
+            steps += 1;
+        }
+        steps
+    } else {
+        for c in chars[..cursor].iter().rev().take_while(|c| **c != '\n') {
+            if left <= 0 {
+                break;
+            }
+            left -= width(c);
+            steps -= 1;
+        }
+        steps
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MouseMode {
     #[default]
@@ -203,6 +234,20 @@ pub fn mouse_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cursor_steps_count_characters_and_stop_at_the_line_ends() {
+        assert_eq!(cursor_steps("hello", 5, -3), -3);
+        assert_eq!(cursor_steps("hello", 0, 2), 2);
+        assert_eq!(cursor_steps("hello", 2, 40), 3);
+        assert_eq!(cursor_steps("hello", 2, -40), -2);
+        // Either half of a wide character lands on it.
+        assert_eq!(cursor_steps("日本語", 0, 4), 2);
+        assert_eq!(cursor_steps("日本語", 0, 5), 2);
+        assert_eq!(cursor_steps("日本語", 3, -2), -1);
+        assert_eq!(cursor_steps("日本語", 3, -1), -1);
+        assert_eq!(cursor_steps("a\nbc", 4, -9), -2);
+        assert_eq!(cursor_steps("", 0, 7), 0);
+    }
     #[test]
     fn modified_keys_and_legacy_controls_keep_their_identity() {
         let ctrl = Modifiers {
